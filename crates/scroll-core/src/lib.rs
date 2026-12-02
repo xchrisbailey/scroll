@@ -317,6 +317,9 @@ impl AppState {
                 if session.summary.status == status {
                     return false;
                 }
+                if !matches!(status, SessionStatus::Running) {
+                    Self::finish_streaming_assistant(session);
+                }
                 if let SessionStatus::Error { message } = &status {
                     session.last_error = Some(message.clone());
                 }
@@ -1167,6 +1170,45 @@ mod tests {
             state
                 .selected_session_for_space(&SpaceId::new("home"))
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn status_change_out_of_running_finishes_streaming_assistant_message() {
+        let mut state = AppState::default();
+        let mut config = ScrollConfig::default();
+        config.set_harness_enabled(HarnessKind::ClaudeCode, true);
+        state.set_config(config);
+
+        let sid = SessionId::new("sess-cancel");
+        state.apply_session_event(SessionEvent::SessionDiscovered(SessionSummary {
+            id: sid.clone(),
+            harness: HarnessKind::ClaudeCode,
+            title: "Cancelable task".into(),
+            cwd: Some("/Users/dev/personal/app".into()),
+            status: SessionStatus::Running,
+            updated_at_epoch_ms: Some(100),
+        }));
+        state.apply_session_event(SessionEvent::AssistantMessageDelta {
+            session_id: sid.clone(),
+            harness: HarnessKind::ClaudeCode,
+            text: "Partial response...".into(),
+        });
+
+        assert!(state.apply_session_event(SessionEvent::StatusChanged {
+            session_id: sid.clone(),
+            harness: HarnessKind::ClaudeCode,
+            status: SessionStatus::Idle,
+        }));
+
+        let session = state.session(&sid).expect("session");
+        assert_eq!(session.summary.status, SessionStatus::Idle);
+        assert_eq!(
+            session.transcript,
+            vec![TranscriptEntry::AssistantMessage {
+                text: "Partial response...".into(),
+                streaming: false,
+            }]
         );
     }
 }

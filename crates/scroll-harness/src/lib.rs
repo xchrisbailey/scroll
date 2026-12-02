@@ -366,4 +366,150 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn harness_registry_dispatches_control_commands_and_reports_approval_capability() {
+        use scroll_core::{ApprovalDecision, SessionStatus, SessionSummary};
+        use std::sync::Mutex;
+
+        let default_registry = crate::HarnessRegistry::with_default_adapters();
+        for kind in HarnessKind::ALL {
+            assert!(default_registry.adapter(kind).is_some());
+            assert!(!default_registry.supports_interactive_approvals(kind));
+        }
+
+        struct ControlFakeAdapter {
+            kind: HarnessKind,
+            interactive: bool,
+            calls: Mutex<Vec<String>>,
+        }
+
+        impl crate::HarnessAdapter for ControlFakeAdapter {
+            fn kind(&self) -> HarnessKind {
+                self.kind
+            }
+
+            fn detect(&self, _config: &HarnessConfig) -> HarnessAvailability {
+                HarnessAvailability::Available {
+                    binary_path: format!("/fake/{}", self.kind.id()),
+                    version: Some("1.0".into()),
+                    endpoint: None,
+                }
+            }
+
+            fn supports_interactive_approvals(&self) -> bool {
+                self.interactive
+            }
+
+            fn start_session(
+                &self,
+                _config: &HarnessConfig,
+                cwd: &str,
+                prompt: &str,
+            ) -> crate::HarnessResult<SessionSummary> {
+                self.calls
+                    .lock()
+                    .expect("lock")
+                    .push(format!("start:{cwd}:{prompt}"));
+                Ok(SessionSummary {
+                    id: SessionId::new("started-1"),
+                    harness: self.kind,
+                    title: prompt.into(),
+                    cwd: Some(cwd.into()),
+                    status: SessionStatus::Running,
+                    updated_at_epoch_ms: Some(1),
+                })
+            }
+
+            fn send_prompt(
+                &self,
+                _config: &HarnessConfig,
+                session_id: &SessionId,
+                prompt: &str,
+            ) -> crate::HarnessResult<()> {
+                self.calls
+                    .lock()
+                    .expect("lock")
+                    .push(format!("send:{}:{prompt}", session_id.as_str()));
+                Ok(())
+            }
+
+            fn cancel_turn(
+                &self,
+                _config: &HarnessConfig,
+                session_id: &SessionId,
+            ) -> crate::HarnessResult<()> {
+                self.calls
+                    .lock()
+                    .expect("lock")
+                    .push(format!("cancel:{}", session_id.as_str()));
+                Ok(())
+            }
+
+            fn respond_approval(
+                &self,
+                _config: &HarnessConfig,
+                session_id: &SessionId,
+                request_id: &str,
+                decision: ApprovalDecision,
+            ) -> crate::HarnessResult<()> {
+                self.calls.lock().expect("lock").push(format!(
+                    "approval:{}:{request_id}:{decision:?}",
+                    session_id.as_str()
+                ));
+                Ok(())
+            }
+        }
+
+        let registry = crate::HarnessRegistry::from_adapters(vec![
+            Box::new(ControlFakeAdapter {
+                kind: HarnessKind::ClaudeCode,
+                interactive: true,
+                calls: Mutex::new(Vec::new()),
+            }),
+            Box::new(ControlFakeAdapter {
+                kind: HarnessKind::Codex,
+                interactive: false,
+                calls: Mutex::new(Vec::new()),
+            }),
+        ]);
+
+        assert!(registry.supports_interactive_approvals(HarnessKind::ClaudeCode));
+        assert!(!registry.supports_interactive_approvals(HarnessKind::Codex));
+        assert!(!registry.supports_interactive_approvals(HarnessKind::OpenCode));
+
+        let mut config = ScrollConfig::default();
+        config.set_harness_enabled(HarnessKind::ClaudeCode, true);
+        config.set_harness_enabled(HarnessKind::Codex, false);
+
+        // Disabled Harness rejects commands cleanly.
+        assert!(matches!(
+            registry.start_session(&config, HarnessKind::Codex, "/tmp", "hi"),
+            Err(crate::HarnessError::Unavailable {
+                harness: HarnessKind::Codex,
+                ..
+            })
+        ));
+
+        // Enabled Harness executes Start, Send, Cancel, and Approve/Deny.
+        let started = registry
+            .start_session(&config, HarnessKind::ClaudeCode, "/Users/dev/work", "hello")
+            .expect("start_session");
+        assert_eq!(started.id, SessionId::new("started-1"));
+        registry
+            .send_prompt(&config, HarnessKind::ClaudeCode, &started.id, "follow up")
+            .expect("send_prompt");
+        registry
+            .cancel_turn(&config, HarnessKind::ClaudeCode, &started.id)
+            .expect("cancel_turn");
+        registry
+            .respond_approval(
+                &config,
+                HarnessKind::ClaudeCode,
+                &started.id,
+                "req-1",
+                ApprovalDecision::ApproveOnce,
+            )
+            .expect("respond_approval");
+    }
 }
