@@ -12,8 +12,10 @@ use scroll_core::{ActiveSurface, HarnessKind, Pane, Space, SpaceAccent, Widget};
 use scroll_harness::{HarnessRegistry, config::default_config_path};
 
 mod connections;
+mod sessions;
 
 use connections::{ScrollAppState, connections_surface};
+use sessions::{session_pane, sessions_widget};
 
 const WINDOW_SIZE: (f32, f32) = (1280.0, 800.0);
 const MIN_WINDOW_SIZE: (f32, f32) = (800.0, 520.0);
@@ -60,7 +62,7 @@ fn view(s: &ScrollAppState, _cx: &mut Cx<ScrollAppState>) -> El {
     let accent = accent_color(active.accent);
 
     let main_surface = match s.core.active_surface() {
-        ActiveSurface::Board => board_surface(active, accent, t),
+        ActiveSurface::Board => board_surface(s, active, accent, t),
         ActiveSurface::Connections => connections_surface(s, t),
     };
 
@@ -238,7 +240,8 @@ fn space_rail(s: &ScrollAppState, t: tok::Theme) -> El {
     rail
 }
 
-fn board_surface(active: &Space, accent: Color, t: tok::Theme) -> El {
+fn board_surface(s: &ScrollAppState, active: &Space, accent: Color, t: tok::Theme) -> El {
+    let counts = s.core.session_counts_for_space(&active.id);
     let header = row()
         .key("board-header")
         .w_full()
@@ -265,10 +268,10 @@ fn board_surface(active: &Space, accent: Color, t: tok::Theme) -> El {
                 )
                 .child(
                     text(format!(
-                        "{} Space · {} widgets · {} pane",
+                        "{} Space · {} sessions · {} widgets",
                         active.name,
-                        active.board.widgets.len(),
-                        active.board.panes.len()
+                        counts.total,
+                        active.board.widgets.len() + 1,
                     ))
                     .key("board-subtitle")
                     .font(type_::LABEL)
@@ -290,7 +293,11 @@ fn board_surface(active: &Space, accent: Color, t: tok::Theme) -> El {
                 ),
         );
 
-    let mut widgets_row = row().key("board-widgets").w_full().gap(16.0);
+    let mut widgets_row = row()
+        .key("board-widgets")
+        .w_full()
+        .gap(16.0)
+        .child(sessions_widget(s, active, accent, t));
     for widget in &active.board.widgets {
         widgets_row = widgets_row.child(widget_card(widget, accent, t));
     }
@@ -301,8 +308,12 @@ fn board_surface(active: &Space, accent: Color, t: tok::Theme) -> El {
         .grow(1.0)
         .min_h(0.0)
         .gap(16.0);
-    for pane in &active.board.panes {
-        panes_col = panes_col.child(pane_surface(pane, accent, t));
+    if let Some(selected_session) = s.core.selected_session_for_space(&active.id) {
+        panes_col = panes_col.child(session_pane(s, selected_session, accent, t));
+    } else {
+        for pane in &active.board.panes {
+            panes_col = panes_col.child(pane_surface(pane, accent, t));
+        }
     }
 
     col()
@@ -451,7 +462,24 @@ fn build_app_with(config_path: PathBuf, registry: HarnessRegistry) -> App<Scroll
 fn main() {
     rune::prewarm_gpu();
     rune::set_app_id("dev.scroll.app");
-    build_app().run();
+    let app = build_app();
+    let handle = app.handle();
+    std::thread::spawn(move || {
+        let mut ticks: u64 = 0;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            ticks = ticks.wrapping_add(1);
+            let should_discover = ticks.is_multiple_of(12);
+            handle.update_if(move |state, _tx| {
+                let mut changed = state.poll_harness_events();
+                if should_discover {
+                    changed |= state.refresh_sessions();
+                }
+                changed
+            });
+        }
+    });
+    app.run();
 }
 
 #[cfg(test)]
@@ -787,5 +815,214 @@ mod tests {
             reloaded.route_directory("/Users/dev/corp/app"),
             SpaceId::new("work")
         );
+    }
+
+    #[test]
+    fn sessions_route_to_spaces_highlight_attention_move_with_persistence_and_stream_in_session_pane()
+     {
+        use scroll_core::{
+            RoutingRule, ScrollConfig, SessionEvent, SessionId, SessionStatus, SessionSummary,
+        };
+        use scroll_harness::config::save_config;
+        use std::sync::Mutex;
+
+        struct StreamingFakeAdapter {
+            kind: HarnessKind,
+            sessions: Vec<SessionSummary>,
+            queued_events: Arc<Mutex<Vec<SessionEvent>>>,
+        }
+
+        impl HarnessAdapter for StreamingFakeAdapter {
+            fn kind(&self) -> HarnessKind {
+                self.kind
+            }
+
+            fn detect(&self, _config: &HarnessConfig) -> HarnessAvailability {
+                HarnessAvailability::Available {
+                    binary_path: format!("/fake/{}", self.kind.id()),
+                    version: Some("1.0.0".into()),
+                    endpoint: None,
+                }
+            }
+
+            fn discover_sessions(
+                &self,
+                _config: &HarnessConfig,
+            ) -> scroll_harness::HarnessResult<Vec<SessionSummary>> {
+                Ok(self.sessions.clone())
+            }
+
+            fn poll_events(&self) -> Vec<SessionEvent> {
+                std::mem::take(&mut *self.queued_events.lock().expect("lock"))
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("scroll").join("config.toml");
+
+        // Pre-seed config with Work directory rule and Claude Code enabled, Codex disabled.
+        let mut initial_cfg = ScrollConfig::default();
+        initial_cfg.set_harness_enabled(HarnessKind::ClaudeCode, true);
+        initial_cfg.set_harness_enabled(HarnessKind::Codex, false);
+        initial_cfg.routing_rules.push(RoutingRule {
+            space_id: SpaceId::new("work"),
+            directory_prefix: "/Users/dev/work".into(),
+        });
+        save_config(&config_path, &initial_cfg).expect("save initial config");
+
+        let claude_events = Arc::new(Mutex::new(Vec::<SessionEvent>::new()));
+        let make_registry = |events: Arc<Mutex<Vec<SessionEvent>>>| {
+            HarnessRegistry::from_adapters(vec![
+                Box::new(StreamingFakeAdapter {
+                    kind: HarnessKind::ClaudeCode,
+                    sessions: vec![
+                        SessionSummary {
+                            id: SessionId::new("home-1"),
+                            harness: HarnessKind::ClaudeCode,
+                            title: "Personal blog".into(),
+                            cwd: Some("/Users/dev/personal/blog".into()),
+                            status: SessionStatus::Idle,
+                            updated_at_epoch_ms: Some(100),
+                        },
+                        SessionSummary {
+                            id: SessionId::new("work-1"),
+                            harness: HarnessKind::ClaudeCode,
+                            title: "Refactor API".into(),
+                            cwd: Some("/Users/dev/work/api".into()),
+                            status: SessionStatus::Running,
+                            updated_at_epoch_ms: Some(200),
+                        },
+                        SessionSummary {
+                            id: SessionId::new("work-2"),
+                            harness: HarnessKind::ClaudeCode,
+                            title: "Deploy prod".into(),
+                            cwd: Some("/Users/dev/work/deploy".into()),
+                            status: SessionStatus::WaitingForApproval,
+                            updated_at_epoch_ms: Some(150),
+                        },
+                    ],
+                    queued_events: events,
+                }),
+                Box::new(StreamingFakeAdapter {
+                    kind: HarnessKind::Codex,
+                    sessions: vec![SessionSummary {
+                        id: SessionId::new("disabled-1"),
+                        harness: HarnessKind::Codex,
+                        title: "Hidden Codex".into(),
+                        cwd: Some("/Users/dev/work/hidden".into()),
+                        status: SessionStatus::Running,
+                        updated_at_epoch_ms: Some(300),
+                    }],
+                    queued_events: Arc::new(Mutex::new(Vec::new())),
+                }),
+            ])
+        };
+
+        let mut rt = build_app_with(config_path.clone(), make_registry(claude_events.clone()))
+            .headless_runtime(WINDOW_SIZE, Env::new(true, 2.0));
+        rt.frame(0.0);
+
+        // Home Board shows only Home Sessions and no attention badge.
+        assert!(rt.find("sessions-widget-home").is_some());
+        assert!(rt.find("session-select-home-1").is_some());
+        assert!(rt.find("session-select-work-1").is_none());
+        assert!(rt.find("session-select-work-2").is_none());
+        assert!(rt.find("session-select-disabled-1").is_none());
+        assert!(rt.find("sessions-attention-badge-home").is_none());
+
+        // Switch to Work Board: shows both Work Sessions, attention badge, and highlighted item.
+        click_key(&mut rt, "space-work");
+        assert!(rt.find("sessions-widget-work").is_some());
+        assert!(rt.find("session-select-work-1").is_some());
+        assert!(rt.find("session-select-work-2").is_some());
+        assert!(rt.find("session-select-home-1").is_none());
+        assert!(rt.find("session-select-disabled-1").is_none());
+        assert!(rt.find("sessions-attention-badge-work").is_some());
+        assert!(rt.find("session-attention-work-2").is_some());
+
+        // Click work-2 to mount its read-only Session Pane.
+        click_key(&mut rt, "session-select-work-2");
+        assert!(rt.find("session-pane-work-2").is_some());
+        assert!(rt.find("session-pane-title").is_some());
+        assert!(rt.find("session-pane-status").is_some());
+
+        // Stream live transcript, tool call, and error events from the fake adapter.
+        {
+            let mut q = claude_events.lock().expect("lock");
+            q.push(SessionEvent::UserMessage {
+                session_id: SessionId::new("work-2"),
+                harness: HarnessKind::ClaudeCode,
+                text: "Ship release".into(),
+            });
+            q.push(SessionEvent::AssistantMessageDelta {
+                session_id: SessionId::new("work-2"),
+                harness: HarnessKind::ClaudeCode,
+                text: "Preparing ".into(),
+            });
+            q.push(SessionEvent::AssistantMessageCompleted {
+                session_id: SessionId::new("work-2"),
+                harness: HarnessKind::ClaudeCode,
+                text: "Preparing release.".into(),
+            });
+            q.push(SessionEvent::ToolCallStarted {
+                session_id: SessionId::new("work-2"),
+                harness: HarnessKind::ClaudeCode,
+                call_id: "c1".into(),
+                tool_name: "deploy_cli".into(),
+                summary: "Run deploy --dry-run".into(),
+            });
+            q.push(SessionEvent::ToolCallCompleted {
+                session_id: SessionId::new("work-2"),
+                harness: HarnessKind::ClaudeCode,
+                call_id: "c1".into(),
+                tool_name: "deploy_cli".into(),
+                output: "Dry run ok".into(),
+                is_error: false,
+            });
+            q.push(SessionEvent::Error {
+                session_id: Some(SessionId::new("work-2")),
+                harness: HarnessKind::ClaudeCode,
+                message: "Auth token expired".into(),
+            });
+        }
+        rt.update(|s, _tx| {
+            s.poll_harness_events();
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.find("session-entry-0").is_some());
+        assert!(rt.find("session-entry-1").is_some());
+        assert!(rt.find("session-entry-2").is_some());
+        assert!(rt.find("session-entry-3").is_some());
+        assert_eq!(
+            rt.state
+                .core
+                .session(&SessionId::new("work-2"))
+                .expect("session")
+                .transcript
+                .len(),
+            4
+        );
+
+        // Closing Session Pane returns to the default Work Pane placeholder.
+        click_key(&mut rt, "session-pane-close");
+        assert!(rt.find("session-pane-work-2").is_none());
+        assert!(rt.find("pane-work-primary").is_some());
+
+        // Manually move work-1 from Work to Home.
+        click_key(&mut rt, "session-move-work-1-to-home");
+        assert!(rt.find("session-select-work-1").is_none());
+
+        // Switch to Home Board: work-1 is now listed under Home.
+        click_key(&mut rt, "space-home");
+        assert!(rt.find("session-select-work-1").is_some());
+
+        // Restart with a fresh runtime: persisted override keeps work-1 in Home.
+        let mut rt2 = build_app_with(config_path, make_registry(Arc::new(Mutex::new(Vec::new()))))
+            .headless_runtime(WINDOW_SIZE, Env::new(true, 2.0));
+        rt2.frame(0.0);
+        assert!(rt2.find("session-select-work-1").is_some());
+        click_key(&mut rt2, "space-work");
+        assert!(rt2.find("session-select-work-1").is_none());
     }
 }

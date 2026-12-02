@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use rune::tok::{self, TextStyle, motion, radius, space, type_};
 use rune::{Color, El, ScrollSpec, TextEdit, Tx, col, el, oklch, row, text, text_input};
-use scroll_core::{AppState, HarnessAvailability, HarnessKind, SpaceAccent, SpaceId};
+use scroll_core::{AppState, HarnessAvailability, HarnessKind, SessionId, SpaceAccent, SpaceId};
 use scroll_harness::HarnessRegistry;
 use scroll_harness::config::{load_or_seed_config, save_config};
 
@@ -56,7 +56,7 @@ impl ScrollAppState {
             routing_edits.insert(sp.id.clone(), TextEdit::new(joined));
         }
 
-        Self {
+        let mut state = Self {
             core,
             config_path,
             registry,
@@ -64,6 +64,36 @@ impl ScrollAppState {
             endpoint_edits,
             routing_edits,
             save_error,
+        };
+        state.refresh_sessions();
+        state.poll_harness_events();
+        state
+    }
+
+    pub fn refresh_sessions(&mut self) -> bool {
+        let events = self.registry.discover_enabled_sessions(self.core.config());
+        let mut changed = false;
+        for event in events {
+            changed |= self.core.apply_session_event(event);
+        }
+        changed
+    }
+
+    pub fn poll_harness_events(&mut self) -> bool {
+        let events = self.registry.poll_enabled_events(self.core.config());
+        let mut changed = false;
+        for event in events {
+            changed |= self.core.apply_session_event(event);
+        }
+        changed
+    }
+
+    pub fn move_session_to_space(&mut self, session_id: &SessionId, target_space: SpaceId) -> bool {
+        if self.core.move_session_to_space(session_id, target_space) {
+            self.persist_config();
+            true
+        } else {
+            false
         }
     }
 
@@ -85,6 +115,10 @@ impl ScrollAppState {
             .config_mut()
             .set_harness_enabled(kind, !currently_enabled)
         {
+            self.core.recompute_session_routing();
+            if !currently_enabled {
+                self.refresh_sessions();
+            }
             self.persist_config();
         }
     }
@@ -152,6 +186,7 @@ impl ScrollAppState {
         self.core
             .config_mut()
             .set_space_routing_prefixes(space_id, prefixes);
+        self.core.recompute_session_routing();
         self.persist_config();
     }
 
