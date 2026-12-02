@@ -280,7 +280,7 @@ fn default_claude_code_adapter() -> Box<dyn HarnessAdapter> {
 }
 
 fn default_antigravity_adapter() -> Box<dyn HarnessAdapter> {
-    Box::new(LocalDetectionAdapter::new(HarnessKind::Antigravity))
+    Box::new(crate::AntigravityAdapter::new())
 }
 
 fn default_codex_adapter() -> Box<dyn HarnessAdapter> {
