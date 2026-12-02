@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify Rune pin consistency
+        run: |
+          python3 - <<'PY'
+          import re, sys
+          text = open("Cargo.toml").read()
+          pins = re.findall(r'git\s*=\s*"([^"]*anomalyco/rune[^"]*)"\s*,\s*rev\s*=\s*"([^"]+)"', text)
+          if not pins:
+              sys.exit("No anomalyco/rune pins found in Cargo.toml")
+          urls = {u for u, _ in pins}
+          revs = {r for _, r in pins}
+          if len(urls) != 1 or len(revs) != 1:
+              sys.exit(f"Mismatched Rune pins in Cargo.toml: urls={urls}, revs={revs}")
+          print(f"OK: {len(pins)} Rune pins aligned on {next(iter(revs))}")
+          PY
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test workspace (unit + headless Rune)
+        run: cargo test --workspace

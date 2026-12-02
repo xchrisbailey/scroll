@@ -34,3 +34,11 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "warn"

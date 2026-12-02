@@ -11,3 +11,7 @@ Uses the five default labels: needs-triage, needs-info, ready-for-agent, ready-f
 ### Domain docs
 
 Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+
+### Rune UI
+
+When editing `crates/scroll-app`, running headless snapshots, or bumping Rune pins, see `docs/agents/rune.md`.

@@ -396,7 +396,10 @@ mod tests {
         // Cmd+2 switches to Work.
         rt.key(KeyEvent {
             key: Key::Command('2'),
-            mods: Mods { cmd: true, ..Mods::default() },
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
         });
         rt.frame(0.0);
         assert_eq!(rt.state.active_space().id, SpaceId::new("work"));
@@ -404,7 +407,10 @@ mod tests {
         // Out-of-range Cmd+9 is a silent no-op.
         rt.key(KeyEvent {
             key: Key::Command('9'),
-            mods: Mods { cmd: true, ..Mods::default() },
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
         });
         rt.frame(0.0);
         assert_eq!(rt.state.active_space().id, SpaceId::new("work"));
@@ -412,7 +418,10 @@ mod tests {
         // Ctrl+Tab wraps from Work back to Home.
         rt.key(KeyEvent {
             key: Key::Tab,
-            mods: Mods { ctrl: true, ..Mods::default() },
+            mods: Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
         });
         rt.frame(0.0);
         assert_eq!(rt.state.active_space().id, SpaceId::new("home"));
@@ -420,7 +429,10 @@ mod tests {
         // Cmd+[ wraps backwards from Home to Work.
         rt.key(KeyEvent {
             key: Key::Command('['),
-            mods: Mods { cmd: true, ..Mods::default() },
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
         });
         rt.frame(0.0);
         assert_eq!(rt.state.active_space().id, SpaceId::new("work"));
@@ -428,7 +440,10 @@ mod tests {
         // Cmd+] wraps forwards from Work to Home.
         rt.key(KeyEvent {
             key: Key::Command(']'),
-            mods: Mods { cmd: true, ..Mods::default() },
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
         });
         rt.frame(0.0);
         assert_eq!(rt.state.active_space().id, SpaceId::new("home"));

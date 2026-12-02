@@ -189,7 +189,9 @@ pub fn default_spaces() -> Vec<Space> {
                     id: PaneId::new("home-primary"),
                     title: "Home Pane".into(),
                     subtitle: "Interactive surface · Home Space".into(),
-                    placeholder: "Panes for personal agent sessions, notes, and tools will mount here.".into(),
+                    placeholder:
+                        "Panes for personal agent sessions, notes, and tools will mount here."
+                            .into(),
                 }],
             },
         },
@@ -223,7 +225,9 @@ pub fn default_spaces() -> Vec<Space> {
                     id: PaneId::new("work-primary"),
                     title: "Work Pane".into(),
                     subtitle: "Interactive surface · Work Space".into(),
-                    placeholder: "Panes for coding agent sessions, terminals, and repos will mount here.".into(),
+                    placeholder:
+                        "Panes for coding agent sessions, terminals, and repos will mount here."
+                            .into(),
                 }],
             },
         },
