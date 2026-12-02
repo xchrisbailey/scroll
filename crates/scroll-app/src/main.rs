@@ -13,16 +13,18 @@ use scroll_harness::{HarnessRegistry, config::default_config_path};
 
 mod connections;
 mod sessions;
+mod state;
 
-use connections::{ScrollAppState, connections_surface};
+use connections::connections_surface;
 use sessions::{new_session_pane, session_pane, sessions_widget};
+use state::ScrollAppState;
 
 const WINDOW_SIZE: (f32, f32) = (1280.0, 800.0);
 const MIN_WINDOW_SIZE: (f32, f32) = (800.0, 520.0);
 const HEADING_TYPE: TextStyle = TextStyle::new(22.0, 650.0);
 const METRIC_TYPE: TextStyle = TextStyle::new(20.0, 600.0);
 
-fn accent_color(accent: SpaceAccent) -> Color {
+pub(crate) fn accent_color(accent: SpaceAccent) -> Color {
     match accent {
         SpaceAccent::Amber => oklch(0.76, 0.15, 65.0),
         SpaceAccent::Indigo => oklch(0.68, 0.16, 265.0),
@@ -687,7 +689,7 @@ mod tests {
     }
 
     #[test]
-    fn connections_view_shows_harnesses_toggles_edits_overrides_and_persists_across_restarts() {
+    fn connections_surface_shows_harnesses_toggles_edits_overrides_and_persists_across_restarts() {
         let dir = tempfile::tempdir().expect("tempdir");
         let config_path = dir.path().join("scroll").join("config.toml");
 

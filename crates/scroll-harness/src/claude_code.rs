@@ -14,7 +14,8 @@ use scroll_core::{
 };
 use serde_json::{Value, json};
 
-use crate::detect::detect_harness;
+use crate::detect::{detect_harness, env_search_paths, resolve_binary};
+use crate::util::{compact_title, now_epoch_ms};
 use crate::{HarnessAdapter, HarnessError, HarnessResult};
 
 const MAX_HYDRATED_TRANSCRIPT_EVENTS: usize = 40;
@@ -44,6 +45,7 @@ struct SharedState {
     hydrated_sessions: HashSet<SessionId>,
     session_cwds: HashMap<SessionId, String>,
     active_processes: HashMap<SessionId, ActiveProcess>,
+    live_sessions: HashMap<SessionId, SessionSummary>,
 }
 
 impl SharedState {
@@ -53,7 +55,41 @@ impl SharedState {
             hydrated_sessions: HashSet::new(),
             session_cwds: HashMap::new(),
             active_processes: HashMap::new(),
+            live_sessions: HashMap::new(),
         }
+    }
+
+    fn push_event(&mut self, event: SessionEvent) {
+        match &event {
+            SessionEvent::StatusChanged {
+                session_id, status, ..
+            } => {
+                if let Some(summary) = self.live_sessions.get_mut(session_id) {
+                    summary.status = status.clone();
+                    summary.updated_at_epoch_ms = now_epoch_ms();
+                }
+            }
+            SessionEvent::ApprovalRequested(req) => {
+                if let Some(summary) = self.live_sessions.get_mut(&req.session_id) {
+                    summary.status = SessionStatus::WaitingForApproval;
+                    summary.updated_at_epoch_ms = now_epoch_ms();
+                }
+            }
+            SessionEvent::Error {
+                session_id: Some(session_id),
+                message,
+                ..
+            } => {
+                if let Some(summary) = self.live_sessions.get_mut(session_id) {
+                    summary.status = SessionStatus::Error {
+                        message: message.clone(),
+                    };
+                    summary.updated_at_epoch_ms = now_epoch_ms();
+                }
+            }
+            _ => {}
+        }
+        self.events.push(event);
     }
 }
 
@@ -106,13 +142,14 @@ impl Drop for ClaudeCodeAdapter {
 
 impl ClaudeCodeAdapter {
     fn resolve_binary(&self, config: &HarnessConfig) -> HarnessResult<String> {
+        let search_paths = env_search_paths();
         if let Some(override_bin) = config
             .binary_override
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if let Some(path) = resolve_executable(override_bin) {
+            if let Some(path) = resolve_binary(override_bin, &search_paths) {
                 return Ok(path.to_string_lossy().into_owned());
             }
             return Err(HarnessError::Unavailable {
@@ -122,7 +159,7 @@ impl ClaudeCodeAdapter {
         }
 
         for candidate in HarnessKind::ClaudeCode.default_binaries() {
-            if let Some(path) = resolve_executable(candidate) {
+            if let Some(path) = resolve_binary(candidate, &search_paths) {
                 return Ok(path.to_string_lossy().into_owned());
             }
         }
@@ -272,7 +309,9 @@ impl ClaudeCodeAdapter {
                 }
                 if !translated.is_empty() {
                     let mut st = state_arc.lock().unwrap_or_else(|e| e.into_inner());
-                    st.events.extend(translated);
+                    for ev in translated {
+                        st.push_event(ev);
+                    }
                 }
             }
 
@@ -308,19 +347,19 @@ impl ClaudeCodeAdapter {
                         } else {
                             stderr_text
                         };
-                        st.events.push(SessionEvent::Error {
+                        st.push_event(SessionEvent::Error {
                             session_id: Some(sid_clone.clone()),
                             harness: HarnessKind::ClaudeCode,
                             message: message.clone(),
                         });
-                        st.events.push(SessionEvent::StatusChanged {
+                        st.push_event(SessionEvent::StatusChanged {
                             session_id: sid_clone,
                             harness: HarnessKind::ClaudeCode,
                             status: SessionStatus::Error { message },
                         });
                     }
                     _ => {
-                        st.events.push(SessionEvent::StatusChanged {
+                        st.push_event(SessionEvent::StatusChanged {
                             session_id: sid_clone,
                             harness: HarnessKind::ClaudeCode,
                             status: SessionStatus::Idle,
@@ -348,68 +387,87 @@ impl HarnessAdapter for ClaudeCodeAdapter {
     }
 
     fn discover_sessions(&self, _config: &HarnessConfig) -> HarnessResult<Vec<SessionSummary>> {
-        let Some(projects_dir) = &self.projects_dir else {
-            return Ok(Vec::new());
-        };
-        if !projects_dir.is_dir() {
-            return Ok(Vec::new());
-        }
-
-        let mut candidate_files: Vec<(u64, PathBuf)> = Vec::new();
-        let Ok(project_entries) = fs::read_dir(projects_dir) else {
-            return Ok(Vec::new());
-        };
-
-        for project_entry in project_entries.flatten() {
-            let project_path = project_entry.path();
-            if !project_path.is_dir() {
-                continue;
-            }
-            let Ok(files) = fs::read_dir(&project_path) else {
-                continue;
-            };
-            for file_entry in files.flatten() {
-                let path = file_entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                    continue;
-                }
-                if !path.is_file() {
-                    continue;
-                }
-                let mtime_ms = file_modified_epoch_ms(&path).unwrap_or(0);
-                candidate_files.push((mtime_ms, path));
-            }
-        }
-
-        // Most recently modified first, capped for responsiveness.
-        candidate_files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        candidate_files.truncate(MAX_DISCOVERED_SESSIONS);
-
         let mut summaries = Vec::new();
+        let mut seen: HashMap<SessionId, usize> = HashMap::new();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
 
-        for (mtime_ms, path) in candidate_files {
-            let Some(parsed) = parse_session_log_file(&path, mtime_ms) else {
-                continue;
-            };
-
-            if let Some(cwd) = &parsed.summary.cwd {
-                state
-                    .session_cwds
-                    .insert(parsed.summary.id.clone(), cwd.clone());
+        if let Some(projects_dir) = &self.projects_dir
+            && projects_dir.is_dir()
+            && let Ok(project_entries) = fs::read_dir(projects_dir)
+        {
+            let mut candidate_files: Vec<(u64, PathBuf)> = Vec::new();
+            for project_entry in project_entries.flatten() {
+                let project_path = project_entry.path();
+                if !project_path.is_dir() {
+                    continue;
+                }
+                let Ok(files) = fs::read_dir(&project_path) else {
+                    continue;
+                };
+                for file_entry in files.flatten() {
+                    let path = file_entry.path();
+                    if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                        continue;
+                    }
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let mtime_ms = file_modified_epoch_ms(&path).unwrap_or(0);
+                    candidate_files.push((mtime_ms, path));
+                }
             }
 
-            if state.hydrated_sessions.insert(parsed.summary.id.clone()) {
-                let start = parsed
-                    .transcript_events
-                    .len()
-                    .saturating_sub(MAX_HYDRATED_TRANSCRIPT_EVENTS);
-                state
-                    .events
-                    .extend(parsed.transcript_events[start..].iter().cloned());
-            }
+            // Most recently modified first, capped for responsiveness.
+            candidate_files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            candidate_files.truncate(MAX_DISCOVERED_SESSIONS);
 
-            summaries.push(parsed.summary);
+            for (mtime_ms, path) in candidate_files {
+                let Some(parsed) = parse_session_log_file(&path, mtime_ms) else {
+                    continue;
+                };
+
+                if let Some(cwd) = &parsed.summary.cwd {
+                    state
+                        .session_cwds
+                        .insert(parsed.summary.id.clone(), cwd.clone());
+                }
+
+                if state.hydrated_sessions.insert(parsed.summary.id.clone()) {
+                    let start = parsed
+                        .transcript_events
+                        .len()
+                        .saturating_sub(MAX_HYDRATED_TRANSCRIPT_EVENTS);
+                    state
+                        .events
+                        .extend(parsed.transcript_events[start..].iter().cloned());
+                }
+
+                seen.insert(parsed.summary.id.clone(), summaries.len());
+                summaries.push(parsed.summary);
+            }
+        }
+
+        // Overlay live in-flight session statuses so background discovery does not
+        // clobber Running / WaitingForApproval sessions with stale Idle disk entries.
+        for (id, live) in &state.live_sessions {
+            if let Some(&idx) = seen.get(id) {
+                if matches!(
+                    live.status,
+                    SessionStatus::Running
+                        | SessionStatus::WaitingForApproval
+                        | SessionStatus::WaitingForInput
+                        | SessionStatus::Error { .. }
+                ) {
+                    summaries[idx].status = live.status.clone();
+                }
+            } else if matches!(
+                live.status,
+                SessionStatus::Running
+                    | SessionStatus::WaitingForApproval
+                    | SessionStatus::WaitingForInput
+            ) {
+                summaries.push(live.clone());
+            }
         }
 
         Ok(summaries)
@@ -430,14 +488,28 @@ impl HarnessAdapter for ClaudeCodeAdapter {
         let session_id = SessionId::new(generate_session_uuid());
         self.spawn_stream_json_process(&binary, Some(cwd), &session_id, false, prompt)?;
 
-        Ok(SessionSummary {
-            id: session_id,
+        let summary = SessionSummary {
+            id: session_id.clone(),
             harness: HarnessKind::ClaudeCode,
-            title: compact_title(prompt),
+            title: compact_title(prompt, 80),
             cwd: (!cwd.trim().is_empty()).then(|| cwd.to_string()),
             status: SessionStatus::Running,
             updated_at_epoch_ms: now_epoch_ms(),
-        })
+        };
+
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .live_sessions
+                .insert(session_id.clone(), summary.clone());
+            state.push_event(SessionEvent::UserMessage {
+                session_id,
+                harness: HarnessKind::ClaudeCode,
+                text: prompt.to_string(),
+            });
+        }
+
+        Ok(summary)
     }
 
     fn send_prompt(
@@ -470,7 +542,12 @@ impl HarnessAdapter for ClaudeCodeAdapter {
             });
             if write_res.is_some() {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                state.events.push(SessionEvent::StatusChanged {
+                state.push_event(SessionEvent::UserMessage {
+                    session_id: session_id.clone(),
+                    harness: HarnessKind::ClaudeCode,
+                    text: prompt.to_string(),
+                });
+                state.push_event(SessionEvent::StatusChanged {
                     session_id: session_id.clone(),
                     harness: HarnessKind::ClaudeCode,
                     status: SessionStatus::Running,
@@ -484,7 +561,36 @@ impl HarnessAdapter for ClaudeCodeAdapter {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.session_cwds.get(session_id).cloned()
         };
-        self.spawn_stream_json_process(&binary, known_cwd.as_deref(), session_id, true, prompt)
+        self.spawn_stream_json_process(&binary, known_cwd.as_deref(), session_id, true, prompt)?;
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .live_sessions
+                .entry(session_id.clone())
+                .and_modify(|s| {
+                    s.status = SessionStatus::Running;
+                    s.updated_at_epoch_ms = now_epoch_ms();
+                })
+                .or_insert_with(|| SessionSummary {
+                    id: session_id.clone(),
+                    harness: HarnessKind::ClaudeCode,
+                    title: compact_title(prompt, 80),
+                    cwd: known_cwd,
+                    status: SessionStatus::Running,
+                    updated_at_epoch_ms: now_epoch_ms(),
+                });
+            state.push_event(SessionEvent::UserMessage {
+                session_id: session_id.clone(),
+                harness: HarnessKind::ClaudeCode,
+                text: prompt.to_string(),
+            });
+            state.push_event(SessionEvent::StatusChanged {
+                session_id: session_id.clone(),
+                harness: HarnessKind::ClaudeCode,
+                status: SessionStatus::Running,
+            });
+        }
+        Ok(())
     }
 
     fn cancel_turn(&self, _config: &HarnessConfig, session_id: &SessionId) -> HarnessResult<()> {
@@ -513,7 +619,7 @@ impl HarnessAdapter for ClaudeCodeAdapter {
         }
 
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.events.push(SessionEvent::StatusChanged {
+        state.push_event(SessionEvent::StatusChanged {
             session_id: session_id.clone(),
             harness: HarnessKind::ClaudeCode,
             status: SessionStatus::Idle,
@@ -570,13 +676,13 @@ impl HarnessAdapter for ClaudeCodeAdapter {
         drop(stdin);
 
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.events.push(SessionEvent::ApprovalResolved {
+        state.push_event(SessionEvent::ApprovalResolved {
             session_id: session_id.clone(),
             harness: HarnessKind::ClaudeCode,
             request_id: request_id.to_string(),
             decision,
         });
-        state.events.push(SessionEvent::StatusChanged {
+        state.push_event(SessionEvent::StatusChanged {
             session_id: session_id.clone(),
             harness: HarnessKind::ClaudeCode,
             status: SessionStatus::Running,
@@ -662,7 +768,7 @@ fn parse_session_log_file(path: &Path, mtime_ms: u64) -> Option<ParsedSessionFil
                     if first_user_prompt.is_none()
                         && let SessionEvent::UserMessage { text, .. } = &ev
                     {
-                        first_user_prompt = Some(compact_title(text));
+                        first_user_prompt = Some(compact_title(text, 80));
                     }
                     transcript_events.push(ev);
                 }
@@ -867,30 +973,14 @@ fn summarize_tool_input(input: Option<&Value>) -> String {
             if let Some(s) = obj.get(key).and_then(Value::as_str)
                 && !s.trim().is_empty()
             {
-                return compact_title(s);
+                return compact_title(s, 80);
             }
         }
         if obj.is_empty() {
             return String::new();
         }
     }
-    compact_title(&val.to_string())
-}
-
-fn compact_title(text: &str) -> String {
-    let single_line = text
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("")
-        .trim();
-    const MAX_CHARS: usize = 80;
-    if single_line.chars().count() <= MAX_CHARS {
-        single_line.to_string()
-    } else {
-        let truncated: String = single_line.chars().take(MAX_CHARS - 1).collect();
-        format!("{truncated}…")
-    }
+    compact_title(&val.to_string(), 80)
 }
 
 fn file_modified_epoch_ms(path: &Path) -> Option<u64> {
@@ -907,60 +997,12 @@ fn default_claude_projects_dir() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".claude").join("projects"))
 }
 
-fn resolve_executable(name_or_path: &str) -> Option<PathBuf> {
-    let expanded = if let Some(rest) = name_or_path.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
-        && !home.is_empty()
-    {
-        format!("{home}/{rest}")
-    } else {
-        name_or_path.to_string()
-    };
-
-    let candidate = Path::new(&expanded);
-    if candidate.components().count() > 1 || candidate.is_absolute() {
-        return is_executable_file(candidate).then(|| candidate.to_path_buf());
-    }
-
-    let paths = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&paths) {
-        let joined = dir.join(candidate);
-        if is_executable_file(&joined) {
-            return Some(joined);
-        }
-    }
-    None
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
 fn write_ndjson_line(stdin: &mut ChildStdin, payload: &Value) -> HarnessResult<()> {
     let encoded = serde_json::to_string(payload)
         .map_err(|e| HarnessError::Protocol(format!("failed to encode NDJSON message: {e}")))?;
     writeln!(stdin, "{encoded}")?;
     stdin.flush()?;
     Ok(())
-}
-
-fn now_epoch_ms() -> Option<u64> {
-    let dur = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
-    u64::try_from(dur.as_millis()).ok()
 }
 
 fn generate_session_uuid() -> String {
@@ -1072,7 +1114,7 @@ fn translate_stream_json_event(
                     .get("description")
                     .and_then(Value::as_str)
                     .filter(|s| !s.trim().is_empty())
-                    .map(compact_title)
+                    .map(|s| compact_title(s, 80))
                     .unwrap_or_else(|| {
                         let s = summarize_tool_input(Some(&input));
                         if s.is_empty() {
@@ -1360,6 +1402,11 @@ for ev in events:
         });
 
         let sid = summary.id;
+        assert!(events.contains(&SessionEvent::UserMessage {
+            session_id: sid.clone(),
+            harness: HarnessKind::ClaudeCode,
+            text: "Run the tests".into(),
+        }));
         assert!(events.contains(&SessionEvent::AssistantMessageDelta {
             session_id: sid.clone(),
             harness: HarnessKind::ClaudeCode,
@@ -1521,6 +1568,11 @@ for raw in sys.stdin:
                 )
             })
         });
+        assert!(first_events.contains(&SessionEvent::UserMessage {
+            session_id: sid.clone(),
+            harness: HarnessKind::ClaudeCode,
+            text: "first follow-up".into(),
+        }));
         assert!(
             first_events.contains(&SessionEvent::AssistantMessageCompleted {
                 session_id: sid.clone(),
@@ -1561,6 +1613,11 @@ for raw in sys.stdin:
                 )
             })
         });
+        assert!(second_events.contains(&SessionEvent::UserMessage {
+            session_id: sid.clone(),
+            harness: HarnessKind::ClaudeCode,
+            text: "second turn".into(),
+        }));
         assert!(
             second_events.contains(&SessionEvent::AssistantMessageCompleted {
                 session_id: sid,

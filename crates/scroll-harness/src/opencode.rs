@@ -1,85 +1,45 @@
-use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
-use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::collections::{HashMap, HashSet};
+use std::process::Command;
+use std::sync::Mutex;
 
 use scroll_core::{
-    ApprovalDecision, ApprovalRequest, HarnessAvailability, HarnessConfig, HarnessKind,
-    SessionEvent, SessionId, SessionStatus, SessionSummary,
+    ApprovalDecision, HarnessAvailability, HarnessConfig, HarnessKind, SessionEvent, SessionId,
+    SessionStatus, SessionSummary,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 
+use crate::acp::{AcpClientManager, AcpCompletionStatus, AcpConfig};
 use crate::detect::detect_harness;
+use crate::util::http_get_json;
 use crate::{HarnessAdapter, HarnessError, HarnessResult};
 
-const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_HYDRATED_TRANSCRIPT_EVENTS: usize = 40;
+
+const OPENCODE_ACP_CONFIG: AcpConfig = AcpConfig {
+    harness: HarnessKind::OpenCode,
+    launch_args: &["acp"],
+    default_title: "OpenCode Session",
+    completion_status: AcpCompletionStatus::Idle,
+    kill_on_cancel: true,
+};
 
 /// Safe default launch arguments for OpenCode's ACP stdio server.
 /// Never passes permission-bypass flags such as `--auto`.
 pub fn opencode_acp_args() -> &'static [&'static str] {
-    &["acp"]
-}
-
-#[derive(Debug, Clone)]
-struct PermissionOption {
-    option_id: String,
-    kind: String,
-}
-
-#[derive(Debug, Clone)]
-struct PendingPermission {
-    rpc_id: Value,
-    options: Vec<PermissionOption>,
-}
-
-type PendingApprovalMap = Arc<Mutex<HashMap<String, PendingPermission>>>;
-
-struct ActiveAcpSession {
-    child: Child,
-    stdin: ChildStdin,
-    next_rpc_id: u64,
-    pending_approvals: PendingApprovalMap,
-}
-
-impl ActiveAcpSession {
-    fn write_json(&mut self, value: &Value) -> HarnessResult<()> {
-        let mut line = serde_json::to_string(value)
-            .map_err(|err| HarnessError::Protocol(format!("serialize ACP message: {err}")))?;
-        line.push('\n');
-        self.stdin.write_all(line.as_bytes())?;
-        self.stdin.flush()?;
-        Ok(())
-    }
-
-    fn allocate_rpc_id(&mut self) -> u64 {
-        let id = self.next_rpc_id;
-        self.next_rpc_id += 1;
-        id
-    }
-
-    fn shutdown(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-impl Drop for ActiveAcpSession {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
+    OPENCODE_ACP_CONFIG.launch_args
 }
 
 /// Concrete [`HarnessAdapter`] for OpenCode, using OpenCode's session interface / local
 /// HTTP server API for discovery and `opencode acp` JSON-RPC over stdio for live control.
-#[derive(Default)]
 pub struct OpenCodeAdapter {
-    known_cwds: Mutex<HashMap<SessionId, String>>,
-    sessions: Mutex<HashMap<SessionId, ActiveAcpSession>>,
-    events: Arc<Mutex<Vec<SessionEvent>>>,
+    acp: AcpClientManager,
+    hydrated_sessions: Mutex<HashSet<SessionId>>,
+}
+
+impl Default for OpenCodeAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl std::fmt::Debug for OpenCodeAdapter {
@@ -90,7 +50,10 @@ impl std::fmt::Debug for OpenCodeAdapter {
 
 impl OpenCodeAdapter {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            acp: AcpClientManager::new(OPENCODE_ACP_CONFIG),
+            hydrated_sessions: Mutex::new(HashSet::new()),
+        }
     }
 
     fn resolve_binary(&self, config: &HarnessConfig) -> HarnessResult<String> {
@@ -109,12 +72,23 @@ impl OpenCodeAdapter {
         }
     }
 
-    fn cache_discovered_cwds(&self, sessions: &[SessionSummary]) {
-        if let Ok(mut cwds) = self.known_cwds.lock() {
-            for session in sessions {
-                if let Some(cwd) = &session.cwd {
-                    cwds.insert(session.id.clone(), cwd.clone());
-                }
+    fn hydrate_http_transcripts(&self, endpoint: &str, sessions: &[SessionSummary]) {
+        let mut hydrated = match self.hydrated_sessions.lock() {
+            Ok(guard) => guard,
+            Err(_) => return,
+        };
+        for session in sessions {
+            if !hydrated.insert(session.id.clone()) {
+                continue;
+            }
+            let path = format!("/session/{}/message", session.id.as_str());
+            let Ok(payload) = http_get_json(endpoint, &path) else {
+                continue;
+            };
+            let events = parse_http_messages(&session.id, &payload);
+            if !events.is_empty() {
+                let start = events.len().saturating_sub(MAX_HYDRATED_TRANSCRIPT_EVENTS);
+                self.acp.push_events(events[start..].iter().cloned());
             }
         }
     }
@@ -134,18 +108,21 @@ impl HarnessAdapter for OpenCodeAdapter {
     }
 
     fn discover_sessions(&self, config: &HarnessConfig) -> HarnessResult<Vec<SessionSummary>> {
-        let sessions = if let Some(endpoint) = config
+        let mut sessions = if let Some(endpoint) = config
             .endpoint_override
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            discover_via_http(endpoint)?
+            let list = discover_via_http(endpoint)?;
+            self.hydrate_http_transcripts(endpoint, &list);
+            list
         } else {
             let binary = self.resolve_binary(config)?;
             discover_via_cli(&binary)?
         };
-        self.cache_discovered_cwds(&sessions);
+        self.acp.record_discovered_cwds(&sessions);
+        self.acp.overlay_live_sessions(&mut sessions);
         Ok(sessions)
     }
 
@@ -156,99 +133,11 @@ impl HarnessAdapter for OpenCodeAdapter {
         prompt: &str,
     ) -> HarnessResult<SessionSummary> {
         let binary = self.resolve_binary(config)?;
-        let (mut child, mut stdin, mut reader) = spawn_acp_process(&binary, cwd)?;
-        let mut next_rpc_id = 1u64;
-
-        let handshake_res = (|| -> HarnessResult<String> {
-            let init_id = next_rpc_id;
-            next_rpc_id += 1;
-            let _ = send_rpc_and_wait(
-                &mut stdin,
-                &mut reader,
-                init_id,
-                "initialize",
-                json!({
-                    "protocolVersion": 1,
-                    "clientCapabilities": {},
-                    "clientInfo": {
-                        "name": "scroll",
-                        "version": env!("CARGO_PKG_VERSION"),
-                    }
-                }),
-            )?;
-
-            let new_id = next_rpc_id;
-            next_rpc_id += 1;
-            let result = send_rpc_and_wait(
-                &mut stdin,
-                &mut reader,
-                new_id,
-                "session/new",
-                json!({
-                    "cwd": cwd,
-                    "mcpServers": [],
-                }),
-            )?;
-            result
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .ok_or_else(|| {
-                    HarnessError::Protocol("OpenCode ACP session/new missing sessionId".into())
-                })
-        })();
-
-        let session_id_str = match handshake_res {
-            Ok(id) => id,
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(err);
-            }
-        };
-
-        let session_id = SessionId::new(session_id_str);
-        if let Ok(mut cwds) = self.known_cwds.lock() {
-            cwds.insert(session_id.clone(), cwd.to_string());
+        let summary = self.acp.start_session(&binary, cwd, prompt)?;
+        if let Ok(mut hydrated) = self.hydrated_sessions.lock() {
+            hydrated.insert(summary.id.clone());
         }
-
-        let pending_approvals: PendingApprovalMap = Arc::new(Mutex::new(HashMap::new()));
-        spawn_acp_reader_thread(
-            session_id.clone(),
-            reader,
-            Arc::clone(&self.events),
-            Arc::clone(&pending_approvals),
-        );
-
-        let mut active = ActiveAcpSession {
-            child,
-            stdin,
-            next_rpc_id,
-            pending_approvals,
-        };
-        let prompt_id = active.allocate_rpc_id();
-        active.write_json(&json!({
-            "jsonrpc": "2.0",
-            "id": prompt_id,
-            "method": "session/prompt",
-            "params": {
-                "sessionId": session_id.as_str(),
-                "prompt": [{ "type": "text", "text": prompt }],
-            }
-        }))?;
-
-        if let Ok(mut map) = self.sessions.lock() {
-            map.insert(session_id.clone(), active);
-        }
-
-        Ok(SessionSummary {
-            id: session_id,
-            harness: HarnessKind::OpenCode,
-            title: summarize_title(prompt),
-            cwd: Some(cwd.to_string()),
-            status: SessionStatus::Running,
-            updated_at_epoch_ms: Some(now_epoch_ms()),
-        })
+        Ok(summary)
     }
 
     fn send_prompt(
@@ -257,185 +146,12 @@ impl HarnessAdapter for OpenCodeAdapter {
         session_id: &SessionId,
         prompt: &str,
     ) -> HarnessResult<()> {
-        // 1. Reuse an active ACP process if one is still alive for this Session.
-        {
-            let mut sessions = self
-                .sessions
-                .lock()
-                .map_err(|_| HarnessError::Protocol("OpenCode sessions mutex poisoned".into()))?;
-            if let Some(active) = sessions.get_mut(session_id) {
-                let alive = matches!(active.child.try_wait(), Ok(None));
-                if alive {
-                    let prompt_id = active.allocate_rpc_id();
-                    active.write_json(&json!({
-                        "jsonrpc": "2.0",
-                        "id": prompt_id,
-                        "method": "session/prompt",
-                        "params": {
-                            "sessionId": session_id.as_str(),
-                            "prompt": [{ "type": "text", "text": prompt }],
-                        }
-                    }))?;
-                    push_event(
-                        &self.events,
-                        SessionEvent::StatusChanged {
-                            session_id: session_id.clone(),
-                            harness: HarnessKind::OpenCode,
-                            status: SessionStatus::Running,
-                        },
-                    );
-                    return Ok(());
-                }
-                sessions.remove(session_id);
-            }
-        }
-
-        // 2. Otherwise spawn a fresh ACP process and load/resume the existing Session.
-        let binary = self.resolve_binary(config)?;
-        let cwd = self
-            .known_cwds
-            .lock()
-            .ok()
-            .and_then(|cwds| cwds.get(session_id).cloned())
-            .or_else(|| {
-                std::env::current_dir()
-                    .ok()
-                    .map(|p| p.to_string_lossy().into_owned())
-            })
-            .unwrap_or_default();
-
-        let (mut child, mut stdin, mut reader) = spawn_acp_process(&binary, &cwd)?;
-        let mut next_rpc_id = 1u64;
-
-        let resume_res = (|| -> HarnessResult<()> {
-            let init_id = next_rpc_id;
-            next_rpc_id += 1;
-            let _ = send_rpc_and_wait(
-                &mut stdin,
-                &mut reader,
-                init_id,
-                "initialize",
-                json!({
-                    "protocolVersion": 1,
-                    "clientCapabilities": {},
-                    "clientInfo": {
-                        "name": "scroll",
-                        "version": env!("CARGO_PKG_VERSION"),
-                    }
-                }),
-            )?;
-
-            let load_id = next_rpc_id;
-            next_rpc_id += 1;
-            let load_result = send_rpc_and_wait(
-                &mut stdin,
-                &mut reader,
-                load_id,
-                "session/load",
-                json!({
-                    "sessionId": session_id.as_str(),
-                    "cwd": cwd,
-                    "mcpServers": [],
-                }),
-            );
-            if load_result.is_err() {
-                let resume_id = next_rpc_id;
-                next_rpc_id += 1;
-                let _ = send_rpc_and_wait(
-                    &mut stdin,
-                    &mut reader,
-                    resume_id,
-                    "session/resume",
-                    json!({
-                        "sessionId": session_id.as_str(),
-                        "cwd": cwd,
-                    }),
-                )?;
-            }
-            Ok(())
-        })();
-
-        if let Err(err) = resume_res {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(err);
-        }
-
-        let pending_approvals: PendingApprovalMap = Arc::new(Mutex::new(HashMap::new()));
-        spawn_acp_reader_thread(
-            session_id.clone(),
-            reader,
-            Arc::clone(&self.events),
-            Arc::clone(&pending_approvals),
-        );
-
-        let mut active = ActiveAcpSession {
-            child,
-            stdin,
-            next_rpc_id,
-            pending_approvals,
-        };
-        let prompt_id = active.allocate_rpc_id();
-        active.write_json(&json!({
-            "jsonrpc": "2.0",
-            "id": prompt_id,
-            "method": "session/prompt",
-            "params": {
-                "sessionId": session_id.as_str(),
-                "prompt": [{ "type": "text", "text": prompt }],
-            }
-        }))?;
-
-        if let Ok(mut map) = self.sessions.lock() {
-            map.insert(session_id.clone(), active);
-        }
-        push_event(
-            &self.events,
-            SessionEvent::StatusChanged {
-                session_id: session_id.clone(),
-                harness: HarnessKind::OpenCode,
-                status: SessionStatus::Running,
-            },
-        );
-        Ok(())
+        self.acp
+            .send_prompt(|| self.resolve_binary(config), session_id, prompt)
     }
 
     fn cancel_turn(&self, _config: &HarnessConfig, session_id: &SessionId) -> HarnessResult<()> {
-        let active = self
-            .sessions
-            .lock()
-            .map_err(|_| HarnessError::Protocol("OpenCode sessions mutex poisoned".into()))?
-            .remove(session_id);
-
-        if let Some(mut active) = active {
-            let _ = active.write_json(&json!({
-                "jsonrpc": "2.0",
-                "method": "session/cancel",
-                "params": {
-                    "sessionId": session_id.as_str(),
-                }
-            }));
-            // Give the ACP process a short grace window to handle session/cancel cleanly
-            // before terminating and reaping it so no orphaned stdio/server processes remain.
-            let deadline = std::time::Instant::now() + Duration::from_millis(150);
-            while std::time::Instant::now() < deadline {
-                if !matches!(active.child.try_wait(), Ok(None)) {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(15));
-            }
-            active.shutdown();
-        }
-
-        push_event(
-            &self.events,
-            SessionEvent::StatusChanged {
-                session_id: session_id.clone(),
-                harness: HarnessKind::OpenCode,
-                status: SessionStatus::Idle,
-            },
-        );
-        Ok(())
+        self.acp.cancel_turn(session_id)
     }
 
     fn respond_approval(
@@ -445,521 +161,79 @@ impl HarnessAdapter for OpenCodeAdapter {
         request_id: &str,
         decision: ApprovalDecision,
     ) -> HarnessResult<()> {
-        let mut sessions = self
-            .sessions
-            .lock()
-            .map_err(|_| HarnessError::Protocol("OpenCode sessions mutex poisoned".into()))?;
-        let active = sessions.get_mut(session_id).ok_or_else(|| {
-            HarnessError::Protocol(format!(
-                "no active OpenCode ACP session found for '{}'",
-                session_id.as_str()
-            ))
-        })?;
-        let pending = active
-            .pending_approvals
-            .lock()
-            .ok()
-            .and_then(|mut map| map.remove(request_id))
-            .ok_or_else(|| {
-                HarnessError::Protocol(format!(
-                    "no pending OpenCode approval request '{request_id}' for session '{}'",
-                    session_id.as_str()
-                ))
-            })?;
-
-        let outcome = select_permission_outcome(&pending.options, &decision);
-        active.write_json(&json!({
-            "jsonrpc": "2.0",
-            "id": pending.rpc_id,
-            "result": {
-                "outcome": outcome,
-            }
-        }))?;
-
-        push_event(
-            &self.events,
-            SessionEvent::ApprovalResolved {
-                session_id: session_id.clone(),
-                harness: HarnessKind::OpenCode,
-                request_id: request_id.to_string(),
-                decision,
-            },
-        );
-        push_event(
-            &self.events,
-            SessionEvent::StatusChanged {
-                session_id: session_id.clone(),
-                harness: HarnessKind::OpenCode,
-                status: SessionStatus::Running,
-            },
-        );
-        Ok(())
+        self.acp.respond_approval(session_id, request_id, decision)
     }
 
     fn poll_events(&self) -> Vec<SessionEvent> {
-        self.events
-            .lock()
-            .map(|mut q| std::mem::take(&mut *q))
-            .unwrap_or_default()
+        self.acp.poll_events()
     }
 }
 
-fn spawn_acp_process(
-    binary: &str,
-    cwd: &str,
-) -> HarnessResult<(Child, ChildStdin, BufReader<ChildStdout>)> {
-    let mut cmd = Command::new(binary);
-    cmd.args(opencode_acp_args())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    if !cwd.is_empty() && Path::new(cwd).is_dir() {
-        cmd.current_dir(cwd);
-    }
-    let mut child = cmd.spawn()?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| HarnessError::Protocol("failed to capture OpenCode ACP stdin".into()))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| HarnessError::Protocol("failed to capture OpenCode ACP stdout".into()))?;
-    Ok((child, stdin, BufReader::new(stdout)))
-}
+fn parse_http_messages(session_id: &SessionId, payload: &Value) -> Vec<SessionEvent> {
+    let Some(items) = payload
+        .as_array()
+        .or_else(|| payload.get("messages").and_then(Value::as_array))
+    else {
+        return Vec::new();
+    };
 
-fn send_rpc_and_wait(
-    stdin: &mut ChildStdin,
-    reader: &mut BufReader<ChildStdout>,
-    rpc_id: u64,
-    method: &str,
-    params: Value,
-) -> HarnessResult<Value> {
-    let req = json!({
-        "jsonrpc": "2.0",
-        "id": rpc_id,
-        "method": method,
-        "params": params,
-    });
-    let mut line = serde_json::to_string(&req)
-        .map_err(|err| HarnessError::Protocol(format!("serialize {method}: {err}")))?;
-    line.push('\n');
-    stdin.write_all(line.as_bytes())?;
-    stdin.flush()?;
+    let mut events = Vec::new();
+    for item in items {
+        let role = item
+            .get("info")
+            .and_then(|info| info.get("role"))
+            .or_else(|| item.get("role"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
 
-    let mut buf = String::new();
-    loop {
-        buf.clear();
-        let bytes = reader.read_line(&mut buf)?;
-        if bytes == 0 {
-            return Err(HarnessError::Protocol(format!(
-                "OpenCode ACP process closed stdout while waiting for {method} response"
-            )));
-        }
-        let trimmed = buf.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+        let text = extract_opencode_message_text(item);
+        let Some(text) = text.filter(|t| !t.trim().is_empty()) else {
             continue;
         };
-        if msg.get("id").and_then(Value::as_u64) == Some(rpc_id) {
-            if let Some(err) = msg.get("error") {
-                let message = err
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("OpenCode ACP error");
-                return Err(HarnessError::Protocol(format!(
-                    "{method} failed: {message}"
-                )));
-            }
-            return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+
+        match role.as_str() {
+            "user" => events.push(SessionEvent::UserMessage {
+                session_id: session_id.clone(),
+                harness: HarnessKind::OpenCode,
+                text,
+            }),
+            "assistant" => events.push(SessionEvent::AssistantMessageCompleted {
+                session_id: session_id.clone(),
+                harness: HarnessKind::OpenCode,
+                text,
+            }),
+            _ => {}
         }
     }
+    events
 }
 
-fn spawn_acp_reader_thread(
-    session_id: SessionId,
-    mut reader: BufReader<ChildStdout>,
-    events: Arc<Mutex<Vec<SessionEvent>>>,
-    pending_approvals: PendingApprovalMap,
-) {
-    thread::spawn(move || {
-        let mut tool_names: HashMap<String, String> = HashMap::new();
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) => break,
-                Ok(_) => {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-                        continue;
-                    };
-                    handle_acp_incoming_message(
-                        &session_id,
-                        &msg,
-                        &mut tool_names,
-                        &events,
-                        &pending_approvals,
-                    );
-                }
-                Err(_) => break,
-            }
-        }
-    });
-}
-
-fn push_event(events: &Arc<Mutex<Vec<SessionEvent>>>, event: SessionEvent) {
-    if let Ok(mut q) = events.lock() {
-        q.push(event);
-    }
-}
-
-fn handle_acp_incoming_message(
-    default_session_id: &SessionId,
-    msg: &Value,
-    tool_names: &mut HashMap<String, String>,
-    events: &Arc<Mutex<Vec<SessionEvent>>>,
-    pending_approvals: &PendingApprovalMap,
-) {
-    // 1. Server-to-client notification or request (has "method")
-    if let Some(method) = msg.get("method").and_then(Value::as_str) {
-        if method == "session/update"
-            && let Some(params) = msg.get("params")
-        {
-            let sid = params
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .map(SessionId::new)
-                .unwrap_or_else(|| default_session_id.clone());
-            if let Some(update) = params.get("update") {
-                handle_session_update(&sid, update, tool_names, events);
-            }
-        } else if method == "session/request_permission"
-            && let Some(params) = msg.get("params")
-        {
-            handle_permission_request(
-                default_session_id,
-                msg.get("id").cloned().unwrap_or(Value::Null),
-                params,
-                events,
-                pending_approvals,
-            );
-        }
-        return;
-    }
-
-    // 2. Response to a client request (e.g. session/prompt completion or error)
-    if msg.get("id").is_some() {
-        if let Some(err) = msg.get("error") {
-            let message = err
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("OpenCode ACP request failed")
-                .to_string();
-            push_event(
-                events,
-                SessionEvent::Error {
-                    session_id: Some(default_session_id.clone()),
-                    harness: HarnessKind::OpenCode,
-                    message: message.clone(),
-                },
-            );
-            push_event(
-                events,
-                SessionEvent::StatusChanged {
-                    session_id: default_session_id.clone(),
-                    harness: HarnessKind::OpenCode,
-                    status: SessionStatus::Error { message },
-                },
-            );
-        } else if let Some(result) = msg.get("result")
-            && result.get("stopReason").is_some()
-        {
-            push_event(
-                events,
-                SessionEvent::StatusChanged {
-                    session_id: default_session_id.clone(),
-                    harness: HarnessKind::OpenCode,
-                    status: SessionStatus::Idle,
-                },
-            );
-        }
-    }
-}
-
-fn handle_session_update(
-    session_id: &SessionId,
-    update: &Value,
-    tool_names: &mut HashMap<String, String>,
-    events: &Arc<Mutex<Vec<SessionEvent>>>,
-) {
-    let kind = update
-        .get("sessionUpdate")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    match kind {
-        "agent_message_chunk" => {
-            if let Some(text) = extract_content_text(update.get("content"))
-                && !text.is_empty()
+fn extract_opencode_message_text(item: &Value) -> Option<String> {
+    if let Some(parts) = item.get("parts").and_then(Value::as_array) {
+        let mut texts = Vec::new();
+        for part in parts {
+            let part_type = part.get("type").and_then(Value::as_str).unwrap_or("text");
+            if part_type == "text"
+                && let Some(t) = part.get("text").and_then(Value::as_str)
+                && !t.trim().is_empty()
             {
-                push_event(
-                    events,
-                    SessionEvent::AssistantMessageDelta {
-                        session_id: session_id.clone(),
-                        harness: HarnessKind::OpenCode,
-                        text,
-                    },
-                );
+                texts.push(t.trim());
             }
         }
-        "tool_call" => {
-            let call_id = update
-                .get("toolCallId")
-                .and_then(Value::as_str)
-                .unwrap_or("tool-call")
-                .to_string();
-            let tool_name = update
-                .get("title")
-                .or_else(|| update.get("kind"))
-                .and_then(Value::as_str)
-                .unwrap_or("tool")
-                .to_string();
-            tool_names.insert(call_id.clone(), tool_name.clone());
-            let summary =
-                summarize_tool_input(update.get("rawInput")).unwrap_or_else(|| tool_name.clone());
-            push_event(
-                events,
-                SessionEvent::ToolCallStarted {
-                    session_id: session_id.clone(),
-                    harness: HarnessKind::OpenCode,
-                    call_id,
-                    tool_name,
-                    summary,
-                },
-            );
+        if !texts.is_empty() {
+            return Some(texts.join("\n"));
         }
-        "tool_call_update" => {
-            let status = update.get("status").and_then(Value::as_str).unwrap_or("");
-            if matches!(status, "completed" | "failed") {
-                let call_id = update
-                    .get("toolCallId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool-call")
-                    .to_string();
-                let tool_name = update
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .or_else(|| tool_names.get(&call_id).cloned())
-                    .unwrap_or_else(|| "tool".into());
-                let output = extract_tool_output(update);
-                push_event(
-                    events,
-                    SessionEvent::ToolCallCompleted {
-                        session_id: session_id.clone(),
-                        harness: HarnessKind::OpenCode,
-                        call_id,
-                        tool_name,
-                        output,
-                        is_error: status == "failed",
-                    },
-                );
-            }
-        }
-        _ => {}
     }
-}
-
-fn handle_permission_request(
-    default_session_id: &SessionId,
-    rpc_id: Value,
-    params: &Value,
-    events: &Arc<Mutex<Vec<SessionEvent>>>,
-    pending_approvals: &PendingApprovalMap,
-) {
-    let session_id = params
-        .get("sessionId")
+    if let Some(text) = item
+        .get("text")
+        .or_else(|| item.get("content"))
         .and_then(Value::as_str)
-        .map(SessionId::new)
-        .unwrap_or_else(|| default_session_id.clone());
-    let tool_call = params.get("toolCall");
-    let tool_name = tool_call
-        .and_then(|tc| tc.get("title").or_else(|| tc.get("kind")))
-        .and_then(Value::as_str)
-        .unwrap_or("tool")
-        .to_string();
-    let command_or_args = tool_call.and_then(|tc| summarize_tool_input(tc.get("rawInput")));
-    let summary = command_or_args
-        .clone()
-        .unwrap_or_else(|| format!("Approve {tool_name}"));
-
-    let request_id = match &rpc_id {
-        Value::String(s) => s.clone(),
-        Value::Number(n) => n.to_string(),
-        _ => tool_call
-            .and_then(|tc| tc.get("toolCallId"))
-            .and_then(Value::as_str)
-            .unwrap_or("perm-request")
-            .to_string(),
-    };
-
-    let options: Vec<PermissionOption> = params
-        .get("options")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|opt| {
-                    let option_id = opt.get("optionId").and_then(Value::as_str)?.to_string();
-                    let kind = opt
-                        .get("kind")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    Some(PermissionOption { option_id, kind })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    if let Ok(mut map) = pending_approvals.lock() {
-        map.insert(request_id.clone(), PendingPermission { rpc_id, options });
-    }
-
-    push_event(
-        events,
-        SessionEvent::ApprovalRequested(ApprovalRequest {
-            id: request_id,
-            session_id,
-            harness: HarnessKind::OpenCode,
-            tool_name,
-            summary,
-            command_or_args,
-        }),
-    );
-}
-
-fn select_permission_outcome(options: &[PermissionOption], decision: &ApprovalDecision) -> Value {
-    let find_kind = |kind: &str| {
-        options
-            .iter()
-            .find(|opt| opt.kind == kind)
-            .map(|opt| opt.option_id.clone())
-    };
-    match decision {
-        ApprovalDecision::ApproveOnce => {
-            let option_id = find_kind("allow_once")
-                .or_else(|| find_kind("allow_always"))
-                .unwrap_or_else(|| "once".into());
-            json!({ "outcome": "selected", "optionId": option_id })
-        }
-        ApprovalDecision::ApproveForSession => {
-            let option_id = find_kind("allow_always")
-                .or_else(|| find_kind("allow_once"))
-                .unwrap_or_else(|| "always".into());
-            json!({ "outcome": "selected", "optionId": option_id })
-        }
-        ApprovalDecision::Deny { .. } => {
-            if let Some(option_id) = find_kind("reject_once").or_else(|| find_kind("reject_always"))
-            {
-                json!({ "outcome": "selected", "optionId": option_id })
-            } else {
-                json!({ "outcome": "cancelled" })
-            }
-        }
-    }
-}
-
-fn extract_content_text(content: Option<&Value>) -> Option<String> {
-    let val = content?;
-    if let Some(text) = val.get("text").and_then(Value::as_str) {
-        return Some(text.to_string());
-    }
-    if let Some(inner) = val.get("content") {
-        return extract_content_text(Some(inner));
-    }
-    if let Some(arr) = val.as_array() {
-        let mut parts = Vec::new();
-        for item in arr {
-            if let Some(t) = extract_content_text(Some(item)) {
-                parts.push(t);
-            }
-        }
-        if !parts.is_empty() {
-            return Some(parts.join("\n"));
-        }
+        && !text.trim().is_empty()
+    {
+        return Some(text.trim().to_string());
     }
     None
-}
-
-fn summarize_tool_input(raw_input: Option<&Value>) -> Option<String> {
-    let val = raw_input?;
-    if let Some(s) = val.as_str() {
-        let trimmed = s.trim();
-        return (!trimmed.is_empty()).then(|| trimmed.to_string());
-    }
-    if let Some(obj) = val.as_object() {
-        for key in ["command", "cmd", "path", "filePath", "file", "query", "url"] {
-            if let Some(s) = obj.get(key).and_then(Value::as_str) {
-                let trimmed = s.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
-                }
-            }
-        }
-        if !obj.is_empty() {
-            return serde_json::to_string(obj).ok();
-        }
-    }
-    None
-}
-
-fn extract_tool_output(update: &Value) -> String {
-    if let Some(text) = extract_content_text(update.get("content")) {
-        return text;
-    }
-    if let Some(raw_output) = update.get("rawOutput") {
-        if let Some(s) = raw_output.as_str() {
-            return s.to_string();
-        }
-        if let Some(obj) = raw_output.as_object() {
-            for key in ["output", "stdout", "error", "message"] {
-                if let Some(s) = obj.get(key).and_then(Value::as_str) {
-                    return s.to_string();
-                }
-            }
-        }
-        if !raw_output.is_null() {
-            return raw_output.to_string();
-        }
-    }
-    String::new()
-}
-
-fn summarize_title(prompt: &str) -> String {
-    let trimmed = prompt.trim();
-    if trimmed.is_empty() {
-        return "OpenCode Session".into();
-    }
-    let first_line = trimmed.lines().next().unwrap_or(trimmed).trim();
-    const MAX_CHARS: usize = 60;
-    if first_line.chars().count() <= MAX_CHARS {
-        first_line.to_string()
-    } else {
-        let truncated: String = first_line.chars().take(MAX_CHARS - 1).collect();
-        format!("{truncated}…")
-    }
-}
-
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 fn discover_via_http(endpoint: &str) -> HarnessResult<Vec<SessionSummary>> {
@@ -1109,130 +383,6 @@ fn parse_session_list(
     Ok(sessions)
 }
 
-fn parse_http_endpoint(endpoint: &str) -> HarnessResult<(String, u16, String)> {
-    let trimmed = endpoint.trim().trim_end_matches('/');
-    let rest = trimmed.strip_prefix("http://").ok_or_else(|| {
-        HarnessError::Protocol(format!(
-            "unsupported OpenCode endpoint '{endpoint}': expected http://..."
-        ))
-    })?;
-    let (authority, base_path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], rest[idx..].trim_end_matches('/').to_string()),
-        None => (rest, String::new()),
-    };
-    let (host, port) = if let Some(colon) = authority.rfind(':') {
-        let host = &authority[..colon];
-        let port: u16 = authority[colon + 1..].parse().map_err(|_| {
-            HarnessError::Protocol(format!("invalid port in OpenCode endpoint '{endpoint}'"))
-        })?;
-        (host.to_string(), port)
-    } else {
-        (authority.to_string(), 80)
-    };
-    if host.is_empty() {
-        return Err(HarnessError::Protocol(format!(
-            "missing host in OpenCode endpoint '{endpoint}'"
-        )));
-    }
-    Ok((host, port, base_path))
-}
-
-fn http_get_json(endpoint: &str, path: &str) -> HarnessResult<Value> {
-    let (host, port, base_path) = parse_http_endpoint(endpoint)?;
-    let full_path = format!("{base_path}{path}");
-
-    let mut stream = TcpStream::connect((host.as_str(), port))?;
-    stream.set_read_timeout(Some(HTTP_TIMEOUT))?;
-    stream.set_write_timeout(Some(HTTP_TIMEOUT))?;
-
-    let request = format!(
-        "GET {full_path} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
-    );
-    stream.write_all(request.as_bytes())?;
-    stream.flush()?;
-
-    let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    reader.read_line(&mut status_line)?;
-    let status_code: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse().ok())
-        .ok_or_else(|| {
-            HarnessError::Protocol(format!(
-                "invalid HTTP status line from OpenCode: '{}'",
-                status_line.trim()
-            ))
-        })?;
-
-    let mut content_length: Option<usize> = None;
-    let mut chunked = false;
-    loop {
-        let mut header_line = String::new();
-        let read = reader.read_line(&mut header_line)?;
-        if read == 0 || header_line.trim().is_empty() {
-            break;
-        }
-        if let Some((name, val)) = header_line.split_once(':') {
-            let name_lower = name.trim().to_ascii_lowercase();
-            let val_trimmed = val.trim();
-            if name_lower == "content-length" {
-                content_length = val_trimmed.parse().ok();
-            } else if name_lower == "transfer-encoding"
-                && val_trimmed.to_ascii_lowercase().contains("chunked")
-            {
-                chunked = true;
-            }
-        }
-    }
-
-    let body = if chunked {
-        read_chunked_body(&mut reader)?
-    } else if let Some(len) = content_length {
-        let mut buf = vec![0u8; len];
-        reader.read_exact(&mut buf)?;
-        buf
-    } else {
-        let mut buf = Vec::new();
-        reader.read_to_end(&mut buf)?;
-        buf
-    };
-
-    if !(200..300).contains(&status_code) {
-        let body_text = String::from_utf8_lossy(&body);
-        return Err(HarnessError::Protocol(format!(
-            "OpenCode HTTP GET {full_path} returned {status_code}: {}",
-            body_text.trim()
-        )));
-    }
-
-    serde_json::from_slice(&body)
-        .map_err(|err| HarnessError::Protocol(format!("invalid JSON from {full_path}: {err}")))
-}
-
-fn read_chunked_body<R: BufRead>(reader: &mut R) -> HarnessResult<Vec<u8>> {
-    let mut out = Vec::new();
-    loop {
-        let mut size_line = String::new();
-        if reader.read_line(&mut size_line)? == 0 {
-            break;
-        }
-        let hex_part = size_line.split(';').next().unwrap_or("").trim();
-        let chunk_size = usize::from_str_radix(hex_part, 16)
-            .map_err(|err| HarnessError::Protocol(format!("invalid HTTP chunk size: {err}")))?;
-        if chunk_size == 0 {
-            break;
-        }
-        let mut chunk = vec![0u8; chunk_size];
-        reader.read_exact(&mut chunk)?;
-        out.extend_from_slice(&chunk);
-        // Consume trailing CRLF after chunk payload.
-        let mut crlf = String::new();
-        let _ = reader.read_line(&mut crlf);
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, BufReader, Write};
@@ -1315,8 +465,32 @@ mod tests {
             "ses_work_1": { "type": "busy" },
             "ses_home_1": { "type": "idle" }
         }"#;
+        let work_messages_fixture = r#"[
+            {
+                "info": { "role": "user" },
+                "parts": [{ "type": "text", "text": "Refactor the billing endpoints" }]
+            },
+            {
+                "info": { "role": "assistant" },
+                "parts": [{ "type": "text", "text": "Updated the billing handlers." }]
+            }
+        ]"#;
+        let home_messages_fixture = r#"[]"#;
 
         let (endpoint, server) = spawn_mock_http_server(vec![
+            ("/session".into(), 200, sessions_fixture.into()),
+            ("/session/status".into(), 200, status_fixture.into()),
+            (
+                "/session/ses_work_1/message".into(),
+                200,
+                work_messages_fixture.into(),
+            ),
+            (
+                "/session/ses_home_1/message".into(),
+                200,
+                home_messages_fixture.into(),
+            ),
+            // Second poll only fetches /session and /session/status (already hydrated).
             ("/session".into(), 200, sessions_fixture.into()),
             ("/session/status".into(), 200, status_fixture.into()),
         ]);
@@ -1331,7 +505,6 @@ mod tests {
         let sessions = adapter
             .discover_sessions(&config)
             .expect("discover sessions via HTTP");
-        server.join().expect("server thread");
 
         assert_eq!(sessions.len(), 2);
         assert_eq!(sessions[0].id, SessionId::new("ses_work_1"));
@@ -1348,6 +521,31 @@ mod tests {
         );
         assert_eq!(sessions[1].status, SessionStatus::Idle);
         assert_eq!(sessions[1].updated_at_epoch_ms, Some(1796196500000));
+
+        // First discovery hydrates transcript entries from GET /session/<id>/message.
+        let hydrated = adapter.poll_events();
+        assert_eq!(
+            hydrated,
+            vec![
+                scroll_core::SessionEvent::UserMessage {
+                    session_id: SessionId::new("ses_work_1"),
+                    harness: HarnessKind::OpenCode,
+                    text: "Refactor the billing endpoints".into(),
+                },
+                scroll_core::SessionEvent::AssistantMessageCompleted {
+                    session_id: SessionId::new("ses_work_1"),
+                    harness: HarnessKind::OpenCode,
+                    text: "Updated the billing handlers.".into(),
+                },
+            ]
+        );
+
+        // Second discovery poll must not duplicate hydrated transcript entries.
+        let _ = adapter
+            .discover_sessions(&config)
+            .expect("second discover via HTTP");
+        server.join().expect("server thread");
+        assert!(adapter.poll_events().is_empty());
     }
 
     #[test]
@@ -1626,10 +824,20 @@ for line in sys.stdin:
             || arg.contains("dangerously")
             || arg.contains("yolo")));
 
+        assert!(events.contains(&SessionEvent::UserMessage {
+            session_id: SessionId::new("ses_acp_1"),
+            harness: HarnessKind::OpenCode,
+            text: "Run tests".into(),
+        }));
         assert!(events.contains(&SessionEvent::AssistantMessageDelta {
             session_id: SessionId::new("ses_acp_1"),
             harness: HarnessKind::OpenCode,
             text: "Checking ".into(),
+        }));
+        assert!(events.contains(&SessionEvent::UserMessage {
+            session_id: SessionId::new("ses_acp_1"),
+            harness: HarnessKind::OpenCode,
+            text: "Run tests".into(),
         }));
         assert!(events.contains(&SessionEvent::AssistantMessageDelta {
             session_id: SessionId::new("ses_acp_1"),
@@ -1790,6 +998,11 @@ for line in sys.stdin:
                 )
             })
         });
+        assert!(follow_up_events.contains(&SessionEvent::UserMessage {
+            session_id: SessionId::new("ses_live_1"),
+            harness: HarnessKind::OpenCode,
+            text: "Second turn".into(),
+        }));
         assert!(
             follow_up_events.contains(&SessionEvent::AssistantMessageDelta {
                 session_id: SessionId::new("ses_live_1"),
@@ -1820,6 +1033,11 @@ for line in sys.stdin:
                 )
             })
         });
+        assert!(resumed_events.contains(&SessionEvent::UserMessage {
+            session_id: SessionId::new("ses_existing_1"),
+            harness: HarnessKind::OpenCode,
+            text: "Continue work".into(),
+        }));
         assert!(
             resumed_events.contains(&SessionEvent::AssistantMessageDelta {
                 session_id: SessionId::new("ses_existing_1"),

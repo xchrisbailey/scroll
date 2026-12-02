@@ -2,7 +2,7 @@ use rune::tok::{self, radius, space, type_};
 use rune::{Color, El, ScrollSpec, Tx, col, el, oklch, row, text, text_input};
 use scroll_core::{ApprovalDecision, Session, SessionStatus, Space, SpaceId, TranscriptEntry};
 
-use crate::connections::ScrollAppState;
+use crate::state::ScrollAppState;
 
 fn running_color() -> Color {
     oklch(0.74, 0.16, 148.0)

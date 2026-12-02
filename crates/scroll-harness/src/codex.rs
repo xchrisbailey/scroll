@@ -7,7 +7,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use scroll_core::{
     ApprovalDecision, ApprovalRequest, HarnessAvailability, HarnessConfig, HarnessKind,
@@ -16,10 +16,12 @@ use scroll_core::{
 use serde_json::{Value, json};
 
 use crate::detect::detect_harness;
+use crate::util::{compact_title, now_epoch_ms};
 use crate::{HarnessAdapter, HarnessError, HarnessResult};
 
 const APP_SERVER_ARGS: &[&str] = &["app-server", "--listen", "stdio://"];
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_HYDRATED_TRANSCRIPT_EVENTS: usize = 40;
 
 /// Returns the safe launch arguments for `codex app-server`.
 /// Scroll never passes `--dangerously-bypass-approvals-and-sandbox`.
@@ -33,6 +35,7 @@ struct SharedState {
     pending_approvals: Mutex<HashMap<(SessionId, String), ParsedApprovalRequest>>,
     active_turns: Mutex<HashMap<SessionId, String>>,
     live_sessions: Mutex<BTreeMap<SessionId, SessionSummary>>,
+    hydrated_sessions: Mutex<BTreeSet<SessionId>>,
 }
 
 impl SharedState {
@@ -43,6 +46,7 @@ impl SharedState {
             pending_approvals: Mutex::new(HashMap::new()),
             active_turns: Mutex::new(HashMap::new()),
             live_sessions: Mutex::new(BTreeMap::new()),
+            hydrated_sessions: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -435,8 +439,23 @@ impl HarnessAdapter for CodexAdapter {
             let mut files = Vec::new();
             collect_jsonl_files(&root, &mut files);
             for path in files {
-                if let Some(summary) = parse_rollout_summary(&path) {
-                    by_id.insert(summary.id.clone(), summary);
+                if let Some(parsed) = parse_rollout_file(&path) {
+                    let should_hydrate = self
+                        .shared
+                        .hydrated_sessions
+                        .lock()
+                        .map(|mut set| set.insert(parsed.summary.id.clone()))
+                        .unwrap_or(false);
+                    if should_hydrate && !parsed.transcript_events.is_empty() {
+                        let start = parsed
+                            .transcript_events
+                            .len()
+                            .saturating_sub(MAX_HYDRATED_TRANSCRIPT_EVENTS);
+                        if let Ok(mut events) = self.shared.events.lock() {
+                            events.extend(parsed.transcript_events[start..].iter().cloned());
+                        }
+                    }
+                    by_id.insert(parsed.summary.id.clone(), parsed.summary);
                 }
             }
         }
@@ -496,11 +515,14 @@ impl HarnessAdapter for CodexAdapter {
             let summary = SessionSummary {
                 id: session_id.clone(),
                 harness: HarnessKind::Codex,
-                title: summarize_title(prompt),
+                title: compact_title(prompt, 80),
                 cwd: Some(cwd.to_string()),
                 status: SessionStatus::Running,
                 updated_at_epoch_ms: now_epoch_ms(),
             };
+            if let Ok(mut hydrated) = self.shared.hydrated_sessions.lock() {
+                hydrated.insert(session_id.clone());
+            }
             if let Ok(mut live) = self.shared.live_sessions.lock() {
                 live.insert(session_id.clone(), summary.clone());
             }
@@ -656,11 +678,15 @@ impl HarnessAdapter for CodexAdapter {
     }
 }
 
-fn now_epoch_ms() -> Option<u64> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|d| d.as_millis() as u64)
+struct ParsedRollout {
+    summary: SessionSummary,
+    transcript_events: Vec<SessionEvent>,
+}
+
+fn push_dedup_transcript_event(out: &mut Vec<SessionEvent>, event: SessionEvent) {
+    if out.last() != Some(&event) {
+        out.push(event);
+    }
 }
 
 fn collect_jsonl_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -677,7 +703,7 @@ fn collect_jsonl_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn parse_rollout_summary(path: &Path) -> Option<SessionSummary> {
+fn parse_rollout_file(path: &Path) -> Option<ParsedRollout> {
     let file = File::open(path).ok()?;
     let updated_at_epoch_ms = file
         .metadata()
@@ -691,6 +717,7 @@ fn parse_rollout_summary(path: &Path) -> Option<SessionSummary> {
     let mut cwd: Option<String> = None;
     let mut title: Option<String> = None;
     let mut status = SessionStatus::Idle;
+    let mut raw_messages: Vec<(bool, String)> = Vec::new();
 
     for line in reader.lines().map_while(Result::ok) {
         let trimmed = line.trim();
@@ -727,28 +754,52 @@ fn parse_rollout_summary(path: &Path) -> Option<SessionSummary> {
                 }
             }
             "response_item" => {
-                if title.is_none()
-                    && let Some(p) = payload
+                if let Some(p) = payload
                     && p.get("type").and_then(Value::as_str) == Some("message")
-                    && p.get("role").and_then(Value::as_str) == Some("user")
+                    && let Some(role) = p.get("role").and_then(Value::as_str)
                     && let Some(text) = extract_message_content_text(p.get("content"))
                 {
-                    title = Some(summarize_title(&text));
+                    match role {
+                        "user" => {
+                            if title.is_none() {
+                                title = Some(compact_title(&text, 80));
+                            }
+                            raw_messages.push((true, text));
+                        }
+                        "assistant" => {
+                            raw_messages.push((false, text));
+                        }
+                        _ => {}
+                    }
                 }
             }
             "event_msg" => {
                 if let Some(p) = payload {
                     match p.get("type").and_then(Value::as_str).unwrap_or("") {
                         "user_message" => {
-                            if title.is_none()
-                                && let Some(text) = p
-                                    .get("message")
-                                    .or_else(|| p.get("text"))
-                                    .and_then(Value::as_str)
+                            if let Some(text) = p
+                                .get("message")
+                                .or_else(|| p.get("text"))
+                                .and_then(Value::as_str)
                             {
                                 let trimmed_text = text.trim();
                                 if !trimmed_text.is_empty() {
-                                    title = Some(summarize_title(trimmed_text));
+                                    if title.is_none() {
+                                        title = Some(compact_title(trimmed_text, 80));
+                                    }
+                                    raw_messages.push((true, trimmed_text.to_string()));
+                                }
+                            }
+                        }
+                        "agent_message" => {
+                            if let Some(text) = p
+                                .get("message")
+                                .or_else(|| p.get("text"))
+                                .and_then(Value::as_str)
+                            {
+                                let trimmed_text = text.trim();
+                                if !trimmed_text.is_empty() {
+                                    raw_messages.push((false, trimmed_text.to_string()));
                                 }
                             }
                         }
@@ -772,6 +823,7 @@ fn parse_rollout_summary(path: &Path) -> Option<SessionSummary> {
     }
 
     let id = session_id?;
+    let sid = SessionId::new(id.clone());
     let title = title
         .or_else(|| {
             cwd.as_deref()
@@ -781,13 +833,34 @@ fn parse_rollout_summary(path: &Path) -> Option<SessionSummary> {
         })
         .unwrap_or_else(|| id.clone());
 
-    Some(SessionSummary {
-        id: SessionId::new(id),
-        harness: HarnessKind::Codex,
-        title,
-        cwd,
-        status,
-        updated_at_epoch_ms,
+    let mut transcript_events = Vec::new();
+    for (is_user, text) in raw_messages {
+        let ev = if is_user {
+            SessionEvent::UserMessage {
+                session_id: sid.clone(),
+                harness: HarnessKind::Codex,
+                text,
+            }
+        } else {
+            SessionEvent::AssistantMessageCompleted {
+                session_id: sid.clone(),
+                harness: HarnessKind::Codex,
+                text,
+            }
+        };
+        push_dedup_transcript_event(&mut transcript_events, ev);
+    }
+
+    Some(ParsedRollout {
+        summary: SessionSummary {
+            id: sid,
+            harness: HarnessKind::Codex,
+            title,
+            cwd,
+            status,
+            updated_at_epoch_ms,
+        },
+        transcript_events,
     })
 }
 
@@ -806,17 +879,6 @@ fn extract_message_content_text(content: Option<&Value>) -> Option<String> {
         None
     } else {
         Some(parts.join(" "))
-    }
-}
-
-fn summarize_title(text: &str) -> String {
-    let single_line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let max_chars = 80;
-    if single_line.chars().count() <= max_chars {
-        single_line
-    } else {
-        let truncated: String = single_line.chars().take(max_chars - 1).collect();
-        format!("{truncated}…")
     }
 }
 
@@ -1326,6 +1388,7 @@ mod tests {
             r#"{"timestamp":"2026-11-24T20:16:06.741Z","type":"session_meta","payload":{"id":"01a20f33-8d92-7b82-b733-6eb423280cec","session_id":"01a20f33-8d92-7b82-b733-6eb423280cec","timestamp":"2026-11-24T20:16:06.741Z","cwd":"/Users/dev/work/api-service","originator":"codex_cli_rs"}}"#,
             r#"{"timestamp":"2026-11-24T20:16:07.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}"#,
             r#"{"timestamp":"2026-11-24T20:16:08.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Fix the flaky integration test"}]}}"#,
+            r#"{"timestamp":"2026-11-24T20:16:11.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Fixed the race condition in the integration test."}]}}"#,
             r#"{"timestamp":"2026-11-24T20:16:12.500Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1"}}"#,
         ]
         .join("\n");
@@ -1377,6 +1440,32 @@ mod tests {
         );
         assert_eq!(sessions[1].title, "Summarize today's notes");
         assert_eq!(sessions[1].status, SessionStatus::Idle);
+
+        // First poll hydrates transcript messages from rollout files; second poll does not duplicate.
+        let hydrated = adapter.poll_events();
+        assert!(hydrated.contains(&SessionEvent::UserMessage {
+            session_id: SessionId::new("01a20f33-8d92-7b82-b733-6eb423280cec"),
+            harness: HarnessKind::Codex,
+            text: "Fix the flaky integration test".into(),
+        }));
+        assert!(hydrated.contains(&SessionEvent::AssistantMessageCompleted {
+            session_id: SessionId::new("01a20f33-8d92-7b82-b733-6eb423280cec"),
+            harness: HarnessKind::Codex,
+            text: "Fixed the race condition in the integration test.".into(),
+        }));
+        assert!(hydrated.contains(&SessionEvent::UserMessage {
+            session_id: SessionId::new("01b20f33-8d92-7b82-b733-6eb423280ced"),
+            harness: HarnessKind::Codex,
+            text: "Summarize today's notes".into(),
+        }));
+
+        let _ = adapter
+            .discover_sessions(&HarnessConfig::default())
+            .expect("second discover");
+        assert!(
+            adapter.poll_events().is_empty(),
+            "subsequent discovery polls must not duplicate hydrated transcript entries"
+        );
     }
 
     #[test]
