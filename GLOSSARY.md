@@ -17,5 +17,13 @@ A compact, glanceable card placed on a **Board** that surfaces summary informati
 _Avoid_: Tile, module, applet
 
 **Pane**:
-A rich, interactive surface placed on a **Board** for active work such as an agent session, terminal, or document.
+A rich, interactive surface placed on a **Board** for active work such as a **Session**, terminal, or document.
 _Avoid_: Panel, window, frame
+
+**Harness**:
+An external agentic tool connected to Scroll (such as Claude Code, Antigravity, Codex, or OpenCode) that executes **Sessions**.
+_Avoid_: Agent, provider, runtime, backend
+
+**Session**:
+A single conversation or task run inside a **Harness**, routed to a **Space** and inspectable or controllable from a **Board**.
+_Avoid_: Agent, thread, chat, run
