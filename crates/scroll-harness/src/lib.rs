@@ -4,12 +4,14 @@
 
 mod adapter;
 pub mod antigravity;
+pub mod codex;
 pub mod config;
 pub mod detect;
 mod error;
 
 pub use adapter::{HarnessAdapter, HarnessRegistry, LocalDetectionAdapter};
 pub use antigravity::AntigravityAdapter;
+pub use codex::CodexAdapter;
 pub use error::{HarnessError, HarnessResult};
 
 #[cfg(test)]
@@ -377,11 +379,9 @@ mod tests {
         let default_registry = crate::HarnessRegistry::with_default_adapters();
         for kind in HarnessKind::ALL {
             assert!(default_registry.adapter(kind).is_some());
-            assert_eq!(
-                default_registry.supports_interactive_approvals(kind),
-                kind == HarnessKind::Antigravity
-            );
         }
+        assert!(default_registry.supports_interactive_approvals(HarnessKind::Antigravity));
+        assert!(default_registry.supports_interactive_approvals(HarnessKind::Codex));
 
         struct ControlFakeAdapter {
             kind: HarnessKind,
