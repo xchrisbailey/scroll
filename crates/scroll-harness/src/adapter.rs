@@ -288,5 +288,5 @@ fn default_codex_adapter() -> Box<dyn HarnessAdapter> {
 }
 
 fn default_opencode_adapter() -> Box<dyn HarnessAdapter> {
-    Box::new(LocalDetectionAdapter::new(HarnessKind::OpenCode))
+    Box::new(crate::opencode::OpenCodeAdapter::new())
 }

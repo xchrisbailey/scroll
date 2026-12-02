@@ -9,12 +9,14 @@ pub mod codex;
 pub mod config;
 pub mod detect;
 mod error;
+pub mod opencode;
 
 pub use adapter::{HarnessAdapter, HarnessRegistry, LocalDetectionAdapter};
 pub use antigravity::AntigravityAdapter;
 pub use claude_code::ClaudeCodeAdapter;
 pub use codex::CodexAdapter;
 pub use error::{HarnessError, HarnessResult};
+pub use opencode::OpenCodeAdapter;
 
 #[cfg(test)]
 mod tests {
@@ -385,6 +387,7 @@ mod tests {
         assert!(default_registry.supports_interactive_approvals(HarnessKind::Antigravity));
         assert!(default_registry.supports_interactive_approvals(HarnessKind::ClaudeCode));
         assert!(default_registry.supports_interactive_approvals(HarnessKind::Codex));
+        assert!(default_registry.supports_interactive_approvals(HarnessKind::OpenCode));
 
         struct ControlFakeAdapter {
             kind: HarnessKind,
