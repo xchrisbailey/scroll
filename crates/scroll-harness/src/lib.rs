@@ -3,12 +3,14 @@
 //! Harness adapters, local binary detection, and TOML configuration persistence.
 
 mod adapter;
+pub mod codex;
 pub mod config;
 pub mod detect;
 mod error;
 pub mod opencode;
 
 pub use adapter::{HarnessAdapter, HarnessRegistry, LocalDetectionAdapter};
+pub use codex::CodexAdapter;
 pub use error::{HarnessError, HarnessResult};
 pub use opencode::OpenCodeAdapter;
 
@@ -377,11 +379,9 @@ mod tests {
         let default_registry = crate::HarnessRegistry::with_default_adapters();
         for kind in HarnessKind::ALL {
             assert!(default_registry.adapter(kind).is_some());
-            assert_eq!(
-                default_registry.supports_interactive_approvals(kind),
-                kind == HarnessKind::OpenCode
-            );
         }
+        assert!(default_registry.supports_interactive_approvals(HarnessKind::Codex));
+        assert!(default_registry.supports_interactive_approvals(HarnessKind::OpenCode));
 
         struct ControlFakeAdapter {
             kind: HarnessKind,
