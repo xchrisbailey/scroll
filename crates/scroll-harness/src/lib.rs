@@ -6,9 +6,11 @@ mod adapter;
 pub mod config;
 pub mod detect;
 mod error;
+pub mod opencode;
 
 pub use adapter::{HarnessAdapter, HarnessRegistry, LocalDetectionAdapter};
 pub use error::{HarnessError, HarnessResult};
+pub use opencode::OpenCodeAdapter;
 
 #[cfg(test)]
 mod tests {
@@ -375,7 +377,10 @@ mod tests {
         let default_registry = crate::HarnessRegistry::with_default_adapters();
         for kind in HarnessKind::ALL {
             assert!(default_registry.adapter(kind).is_some());
-            assert!(!default_registry.supports_interactive_approvals(kind));
+            assert_eq!(
+                default_registry.supports_interactive_approvals(kind),
+                kind == HarnessKind::OpenCode
+            );
         }
 
         struct ControlFakeAdapter {
