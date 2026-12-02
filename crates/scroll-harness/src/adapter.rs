@@ -1,0 +1,146 @@
+use std::collections::BTreeMap;
+
+use scroll_core::{
+    ApprovalDecision, HarnessAvailability, HarnessConfig, HarnessKind, ScrollConfig, SessionEvent,
+    SessionId, SessionSummary,
+};
+
+use crate::detect::detect_harness;
+use crate::{HarnessError, HarnessResult};
+
+/// Unified interface implemented by each Harness adapter (Claude Code, Antigravity,
+/// Codex, OpenCode) as well as fake adapters in headless tests.
+pub trait HarnessAdapter: Send + Sync {
+    fn kind(&self) -> HarnessKind;
+
+    /// Checks whether this Harness is available locally, honoring any binary or endpoint override.
+    fn detect(&self, config: &HarnessConfig) -> HarnessAvailability;
+
+    /// Discovers existing Sessions owned by this Harness.
+    fn discover_sessions(&self, config: &HarnessConfig) -> HarnessResult<Vec<SessionSummary>> {
+        let _ = config;
+        Ok(Vec::new())
+    }
+
+    /// Starts a new Session in `cwd` with an initial prompt.
+    fn start_session(
+        &self,
+        config: &HarnessConfig,
+        cwd: &str,
+        prompt: &str,
+    ) -> HarnessResult<SessionSummary> {
+        let _ = (config, cwd, prompt);
+        Err(HarnessError::Unsupported(
+            "start_session not implemented for this adapter".into(),
+        ))
+    }
+
+    /// Sends a follow-up prompt to an existing Session.
+    fn send_prompt(
+        &self,
+        config: &HarnessConfig,
+        session_id: &SessionId,
+        prompt: &str,
+    ) -> HarnessResult<()> {
+        let _ = (config, session_id, prompt);
+        Err(HarnessError::Unsupported(
+            "send_prompt not implemented for this adapter".into(),
+        ))
+    }
+
+    /// Cancels an active turn in a Session.
+    fn cancel_turn(&self, config: &HarnessConfig, session_id: &SessionId) -> HarnessResult<()> {
+        let _ = (config, session_id);
+        Err(HarnessError::Unsupported(
+            "cancel_turn not implemented for this adapter".into(),
+        ))
+    }
+
+    /// Responds to a pending tool approval request.
+    fn respond_approval(
+        &self,
+        config: &HarnessConfig,
+        session_id: &SessionId,
+        request_id: &str,
+        decision: ApprovalDecision,
+    ) -> HarnessResult<()> {
+        let _ = (config, session_id, request_id, decision);
+        Err(HarnessError::Unsupported(
+            "respond_approval not implemented for this adapter".into(),
+        ))
+    }
+
+    /// Drains any pending structured events emitted by this adapter.
+    fn poll_events(&self) -> Vec<SessionEvent> {
+        Vec::new()
+    }
+}
+
+/// Default local binary-detection adapter for a given [`HarnessKind`].
+#[derive(Debug, Clone, Copy)]
+pub struct LocalDetectionAdapter {
+    kind: HarnessKind,
+}
+
+impl LocalDetectionAdapter {
+    pub fn new(kind: HarnessKind) -> Self {
+        Self { kind }
+    }
+}
+
+impl HarnessAdapter for LocalDetectionAdapter {
+    fn kind(&self) -> HarnessKind {
+        self.kind
+    }
+
+    fn detect(&self, config: &HarnessConfig) -> HarnessAvailability {
+        detect_harness(self.kind, config)
+    }
+}
+
+/// Registry holding the active [`HarnessAdapter`] implementation for each [`HarnessKind`].
+pub struct HarnessRegistry {
+    adapters: BTreeMap<HarnessKind, Box<dyn HarnessAdapter>>,
+}
+
+impl HarnessRegistry {
+    /// Creates a registry using local binary detection for all four supported Harnesses.
+    pub fn local_default() -> Self {
+        let adapters = HarnessKind::ALL
+            .into_iter()
+            .map(|kind| Box::new(LocalDetectionAdapter::new(kind)) as Box<dyn HarnessAdapter>)
+            .collect();
+        Self::from_adapters(adapters)
+    }
+
+    /// Creates a registry from caller-supplied adapters (e.g. fakes in tests or live adapters).
+    pub fn from_adapters(adapters: Vec<Box<dyn HarnessAdapter>>) -> Self {
+        let mut map = BTreeMap::new();
+        for adapter in adapters {
+            map.insert(adapter.kind(), adapter);
+        }
+        Self { adapters: map }
+    }
+
+    pub fn adapter(&self, kind: HarnessKind) -> Option<&dyn HarnessAdapter> {
+        self.adapters.get(&kind).map(Box::as_ref)
+    }
+
+    pub fn detect_one(&self, kind: HarnessKind, config: &HarnessConfig) -> HarnessAvailability {
+        match self.adapters.get(&kind) {
+            Some(adapter) => adapter.detect(config),
+            None => HarnessAvailability::Unavailable {
+                reason: "No adapter registered".into(),
+            },
+        }
+    }
+
+    pub fn detect_all(&self, config: &ScrollConfig) -> BTreeMap<HarnessKind, HarnessAvailability> {
+        let mut result = BTreeMap::new();
+        for kind in HarnessKind::ALL {
+            let harness_cfg = config.harness_config(kind);
+            result.insert(kind, self.detect_one(kind, &harness_cfg));
+        }
+        result
+    }
+}

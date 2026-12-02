@@ -10,7 +10,11 @@ path = "src/main.rs"
 
 [dependencies]
 scroll-core.workspace = true
+scroll-harness.workspace = true
 rune.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints]
 workspace = true
