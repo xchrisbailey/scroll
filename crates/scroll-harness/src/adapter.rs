@@ -284,7 +284,7 @@ fn default_antigravity_adapter() -> Box<dyn HarnessAdapter> {
 }
 
 fn default_codex_adapter() -> Box<dyn HarnessAdapter> {
-    Box::new(LocalDetectionAdapter::new(HarnessKind::Codex))
+    Box::new(crate::codex::CodexAdapter::new())
 }
 
 fn default_opencode_adapter() -> Box<dyn HarnessAdapter> {
