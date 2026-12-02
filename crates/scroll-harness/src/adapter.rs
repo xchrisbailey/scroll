@@ -16,6 +16,12 @@ pub trait HarnessAdapter: Send + Sync {
     /// Checks whether this Harness is available locally, honoring any binary or endpoint override.
     fn detect(&self, config: &HarnessConfig) -> HarnessAvailability;
 
+    /// Whether this adapter supports replying interactively to tool permission requests.
+    /// When `false`, the Session Pane falls back to a passive "Awaiting approval" indicator.
+    fn supports_interactive_approvals(&self) -> bool {
+        false
+    }
+
     /// Discovers existing Sessions owned by this Harness.
     fn discover_sessions(&self, config: &HarnessConfig) -> HarnessResult<Vec<SessionSummary>> {
         let _ = config;
@@ -104,13 +110,19 @@ pub struct HarnessRegistry {
 }
 
 impl HarnessRegistry {
+    /// Creates a registry populated with the default adapter for each supported Harness.
+    pub fn with_default_adapters() -> Self {
+        Self::from_adapters(vec![
+            default_claude_code_adapter(),
+            default_antigravity_adapter(),
+            default_codex_adapter(),
+            default_opencode_adapter(),
+        ])
+    }
+
     /// Creates a registry using local binary detection for all four supported Harnesses.
     pub fn local_default() -> Self {
-        let adapters = HarnessKind::ALL
-            .into_iter()
-            .map(|kind| Box::new(LocalDetectionAdapter::new(kind)) as Box<dyn HarnessAdapter>)
-            .collect();
-        Self::from_adapters(adapters)
+        Self::with_default_adapters()
     }
 
     /// Creates a registry from caller-supplied adapters (e.g. fakes in tests or live adapters).
@@ -124,6 +136,79 @@ impl HarnessRegistry {
 
     pub fn adapter(&self, kind: HarnessKind) -> Option<&dyn HarnessAdapter> {
         self.adapters.get(&kind).map(Box::as_ref)
+    }
+
+    pub fn supports_interactive_approvals(&self, kind: HarnessKind) -> bool {
+        self.adapters
+            .get(&kind)
+            .is_some_and(|adapter| adapter.supports_interactive_approvals())
+    }
+
+    fn enabled_adapter(
+        &self,
+        config: &ScrollConfig,
+        kind: HarnessKind,
+    ) -> HarnessResult<(&dyn HarnessAdapter, HarnessConfig)> {
+        let harness_cfg = config.harness_config(kind);
+        if !harness_cfg.enabled {
+            return Err(HarnessError::Unavailable {
+                harness: kind,
+                reason: "Harness is disabled in Connections".into(),
+            });
+        }
+        let adapter =
+            self.adapters
+                .get(&kind)
+                .map(Box::as_ref)
+                .ok_or_else(|| HarnessError::Unavailable {
+                    harness: kind,
+                    reason: "No adapter registered".into(),
+                })?;
+        Ok((adapter, harness_cfg))
+    }
+
+    pub fn start_session(
+        &self,
+        config: &ScrollConfig,
+        harness: HarnessKind,
+        cwd: &str,
+        prompt: &str,
+    ) -> HarnessResult<SessionSummary> {
+        let (adapter, harness_cfg) = self.enabled_adapter(config, harness)?;
+        adapter.start_session(&harness_cfg, cwd, prompt)
+    }
+
+    pub fn send_prompt(
+        &self,
+        config: &ScrollConfig,
+        harness: HarnessKind,
+        session_id: &SessionId,
+        prompt: &str,
+    ) -> HarnessResult<()> {
+        let (adapter, harness_cfg) = self.enabled_adapter(config, harness)?;
+        adapter.send_prompt(&harness_cfg, session_id, prompt)
+    }
+
+    pub fn cancel_turn(
+        &self,
+        config: &ScrollConfig,
+        harness: HarnessKind,
+        session_id: &SessionId,
+    ) -> HarnessResult<()> {
+        let (adapter, harness_cfg) = self.enabled_adapter(config, harness)?;
+        adapter.cancel_turn(&harness_cfg, session_id)
+    }
+
+    pub fn respond_approval(
+        &self,
+        config: &ScrollConfig,
+        harness: HarnessKind,
+        session_id: &SessionId,
+        request_id: &str,
+        decision: ApprovalDecision,
+    ) -> HarnessResult<()> {
+        let (adapter, harness_cfg) = self.enabled_adapter(config, harness)?;
+        adapter.respond_approval(&harness_cfg, session_id, request_id, decision)
     }
 
     pub fn detect_one(&self, kind: HarnessKind, config: &HarnessConfig) -> HarnessAvailability {
@@ -188,4 +273,20 @@ impl HarnessRegistry {
         }
         events
     }
+}
+
+fn default_claude_code_adapter() -> Box<dyn HarnessAdapter> {
+    Box::new(LocalDetectionAdapter::new(HarnessKind::ClaudeCode))
+}
+
+fn default_antigravity_adapter() -> Box<dyn HarnessAdapter> {
+    Box::new(LocalDetectionAdapter::new(HarnessKind::Antigravity))
+}
+
+fn default_codex_adapter() -> Box<dyn HarnessAdapter> {
+    Box::new(LocalDetectionAdapter::new(HarnessKind::Codex))
+}
+
+fn default_opencode_adapter() -> Box<dyn HarnessAdapter> {
+    Box::new(LocalDetectionAdapter::new(HarnessKind::OpenCode))
 }

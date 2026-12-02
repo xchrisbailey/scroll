@@ -4,7 +4,10 @@ use std::sync::Arc;
 
 use rune::tok::{self, TextStyle, motion, radius, space, type_};
 use rune::{Color, El, ScrollSpec, TextEdit, Tx, col, el, oklch, row, text, text_input};
-use scroll_core::{AppState, HarnessAvailability, HarnessKind, SessionId, SpaceAccent, SpaceId};
+use scroll_core::{
+    AppState, ApprovalDecision, HarnessAvailability, HarnessKind, SessionEvent, SessionId,
+    SessionStatus, SpaceAccent, SpaceId,
+};
 use scroll_harness::HarnessRegistry;
 use scroll_harness::config::{load_or_seed_config, save_config};
 
@@ -18,6 +21,13 @@ pub struct ScrollAppState {
     endpoint_edits: BTreeMap<HarnessKind, TextEdit>,
     routing_edits: BTreeMap<SpaceId, TextEdit>,
     save_error: Option<String>,
+    new_session_open: bool,
+    new_session_harness: Option<HarnessKind>,
+    new_session_cwd: TextEdit,
+    new_session_prompt: TextEdit,
+    new_session_error: Option<String>,
+    session_prompt_edits: BTreeMap<SessionId, TextEdit>,
+    empty_prompt_edit: TextEdit,
 }
 
 impl ScrollAppState {
@@ -64,10 +74,249 @@ impl ScrollAppState {
             endpoint_edits,
             routing_edits,
             save_error,
+            new_session_open: false,
+            new_session_harness: None,
+            new_session_cwd: TextEdit::default(),
+            new_session_prompt: TextEdit::default(),
+            new_session_error: None,
+            session_prompt_edits: BTreeMap::new(),
+            empty_prompt_edit: TextEdit::default(),
         };
         state.refresh_sessions();
         state.poll_harness_events();
         state
+    }
+
+    pub fn enabled_harnesses(&self) -> Vec<HarnessKind> {
+        HarnessKind::ALL
+            .into_iter()
+            .filter(|kind| self.core.config().harness_config(*kind).enabled)
+            .collect()
+    }
+
+    pub fn is_new_session_open(&self) -> bool {
+        self.new_session_open
+    }
+
+    pub fn open_new_session(&mut self) {
+        self.new_session_open = true;
+        self.new_session_error = None;
+        self.new_session_prompt.clear();
+        let enabled = self.enabled_harnesses();
+        if self
+            .new_session_harness
+            .is_none_or(|kind| !enabled.contains(&kind))
+        {
+            self.new_session_harness = enabled.first().copied();
+        }
+        let active_space_id = self.core.active_space().id.clone();
+        let default_cwd = self
+            .core
+            .config()
+            .routing_prefixes_for_space(&active_space_id)
+            .first()
+            .copied()
+            .unwrap_or_default();
+        self.new_session_cwd = TextEdit::new(default_cwd);
+    }
+
+    pub fn close_new_session(&mut self) {
+        self.new_session_open = false;
+        self.new_session_error = None;
+        self.new_session_prompt.clear();
+    }
+
+    pub fn new_session_harness(&self) -> Option<HarnessKind> {
+        self.new_session_harness
+    }
+
+    pub fn select_new_session_harness(&mut self, kind: HarnessKind) {
+        if self.core.config().harness_config(kind).enabled {
+            self.new_session_harness = Some(kind);
+            self.new_session_error = None;
+        }
+    }
+
+    pub fn new_session_cwd_edit(&self) -> &TextEdit {
+        &self.new_session_cwd
+    }
+
+    pub fn new_session_cwd_edit_mut(&mut self) -> &mut TextEdit {
+        &mut self.new_session_cwd
+    }
+
+    pub fn new_session_prompt_edit(&self) -> &TextEdit {
+        &self.new_session_prompt
+    }
+
+    pub fn new_session_prompt_edit_mut(&mut self) -> &mut TextEdit {
+        &mut self.new_session_prompt
+    }
+
+    pub fn new_session_error(&self) -> Option<&str> {
+        self.new_session_error.as_deref()
+    }
+
+    pub fn submit_new_session(&mut self) -> bool {
+        let Some(harness) = self.new_session_harness else {
+            self.new_session_error = Some("Enable a Harness in Connections first.".into());
+            return false;
+        };
+        let cwd = self.new_session_cwd.text.trim().to_string();
+        if cwd.is_empty() {
+            self.new_session_error = Some("Enter a working directory.".into());
+            return false;
+        }
+        let prompt = self.new_session_prompt.text.trim().to_string();
+        if prompt.is_empty() {
+            self.new_session_error = Some("Enter an initial prompt.".into());
+            return false;
+        }
+        match self
+            .registry
+            .start_session(self.core.config(), harness, &cwd, &prompt)
+        {
+            Ok(summary) => {
+                let sid = summary.id.clone();
+                self.core
+                    .apply_session_event(SessionEvent::SessionDiscovered(summary));
+                self.core.select_session(&sid);
+                self.poll_harness_events();
+                self.close_new_session();
+                true
+            }
+            Err(err) => {
+                self.new_session_error = Some(err.to_string());
+                false
+            }
+        }
+    }
+
+    pub fn session_prompt_edit(&self, session_id: &SessionId) -> &TextEdit {
+        self.session_prompt_edits
+            .get(session_id)
+            .unwrap_or(&self.empty_prompt_edit)
+    }
+
+    pub fn session_prompt_edit_mut(&mut self, session_id: &SessionId) -> &mut TextEdit {
+        self.session_prompt_edits
+            .entry(session_id.clone())
+            .or_default()
+    }
+
+    pub fn send_session_prompt(&mut self, session_id: &SessionId) -> bool {
+        let Some(harness) = self.core.session(session_id).map(|s| s.summary.harness) else {
+            return false;
+        };
+        let prompt = self
+            .session_prompt_edits
+            .get(session_id)
+            .map(|e| e.text.trim().to_string())
+            .unwrap_or_default();
+        if prompt.is_empty() {
+            return false;
+        }
+        match self
+            .registry
+            .send_prompt(self.core.config(), harness, session_id, &prompt)
+        {
+            Ok(()) => {
+                if let Some(edit) = self.session_prompt_edits.get_mut(session_id) {
+                    edit.clear();
+                }
+                self.core.apply_session_event(SessionEvent::StatusChanged {
+                    session_id: session_id.clone(),
+                    harness,
+                    status: SessionStatus::Running,
+                });
+                self.poll_harness_events();
+                true
+            }
+            Err(err) => {
+                self.core.apply_session_event(SessionEvent::Error {
+                    session_id: Some(session_id.clone()),
+                    harness,
+                    message: err.to_string(),
+                });
+                false
+            }
+        }
+    }
+
+    pub fn cancel_session_turn(&mut self, session_id: &SessionId) -> bool {
+        let Some(harness) = self.core.session(session_id).map(|s| s.summary.harness) else {
+            return false;
+        };
+        match self
+            .registry
+            .cancel_turn(self.core.config(), harness, session_id)
+        {
+            Ok(()) => {
+                self.poll_harness_events();
+                if self
+                    .core
+                    .session(session_id)
+                    .is_some_and(|s| matches!(s.summary.status, SessionStatus::Running))
+                {
+                    self.core.apply_session_event(SessionEvent::StatusChanged {
+                        session_id: session_id.clone(),
+                        harness,
+                        status: SessionStatus::Idle,
+                    });
+                }
+                true
+            }
+            Err(err) => {
+                self.core.apply_session_event(SessionEvent::Error {
+                    session_id: Some(session_id.clone()),
+                    harness,
+                    message: err.to_string(),
+                });
+                false
+            }
+        }
+    }
+
+    pub fn supports_interactive_approvals(&self, kind: HarnessKind) -> bool {
+        self.registry.supports_interactive_approvals(kind)
+    }
+
+    pub fn respond_approval(
+        &mut self,
+        session_id: &SessionId,
+        request_id: &str,
+        decision: ApprovalDecision,
+    ) -> bool {
+        let Some(harness) = self.core.session(session_id).map(|s| s.summary.harness) else {
+            return false;
+        };
+        match self.registry.respond_approval(
+            self.core.config(),
+            harness,
+            session_id,
+            request_id,
+            decision.clone(),
+        ) {
+            Ok(()) => {
+                self.core
+                    .apply_session_event(SessionEvent::ApprovalResolved {
+                        session_id: session_id.clone(),
+                        harness,
+                        request_id: request_id.to_string(),
+                        decision,
+                    });
+                self.poll_harness_events();
+                true
+            }
+            Err(err) => {
+                self.core.apply_session_event(SessionEvent::Error {
+                    session_id: Some(session_id.clone()),
+                    harness,
+                    message: err.to_string(),
+                });
+                false
+            }
+        }
     }
 
     pub fn refresh_sessions(&mut self) -> bool {

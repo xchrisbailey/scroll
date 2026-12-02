@@ -15,7 +15,7 @@ mod connections;
 mod sessions;
 
 use connections::{ScrollAppState, connections_surface};
-use sessions::{session_pane, sessions_widget};
+use sessions::{new_session_pane, session_pane, sessions_widget};
 
 const WINDOW_SIZE: (f32, f32) = (1280.0, 800.0);
 const MIN_WINDOW_SIZE: (f32, f32) = (800.0, 520.0);
@@ -279,6 +279,27 @@ fn board_surface(s: &ScrollAppState, active: &Space, accent: Color, t: tok::Them
                 ),
         )
         .child(
+            el().key("new-session-button")
+                .role("button")
+                .label("New Session")
+                .focusable(true)
+                .px(space::S3)
+                .py(space::S1)
+                .radius(radius::SM)
+                .fill(accent.alpha(0.22))
+                .border(1.0, accent.alpha(0.65))
+                .hover(accent.alpha(0.32))
+                .on_press(|state: &mut ScrollAppState| {
+                    state.open_new_session();
+                })
+                .child(
+                    text("+ New Session")
+                        .key("new-session-button-text")
+                        .font(type_::LABEL)
+                        .color(t.text),
+                ),
+        )
+        .child(
             el().key("shortcut-hint")
                 .px(space::S3)
                 .py(space::S1)
@@ -308,7 +329,9 @@ fn board_surface(s: &ScrollAppState, active: &Space, accent: Color, t: tok::Them
         .grow(1.0)
         .min_h(0.0)
         .gap(16.0);
-    if let Some(selected_session) = s.core.selected_session_for_space(&active.id) {
+    if s.is_new_session_open() {
+        panes_col = panes_col.child(new_session_pane(s, accent, t));
+    } else if let Some(selected_session) = s.core.selected_session_for_space(&active.id) {
         panes_col = panes_col.child(session_pane(s, selected_session, accent, t));
     } else {
         for pane in &active.board.panes {
@@ -422,13 +445,16 @@ fn pane_surface(pane: &Pane, accent: Color, t: tok::Theme) -> El {
 }
 
 fn build_app() -> App<ScrollAppState> {
-    build_app_with(default_config_path(), HarnessRegistry::local_default())
+    build_app_with(
+        default_config_path(),
+        HarnessRegistry::with_default_adapters(),
+    )
 }
 
 fn default_app_state() -> ScrollAppState {
     ScrollAppState::load(
         default_config_path(),
-        Arc::new(HarnessRegistry::local_default()),
+        Arc::new(HarnessRegistry::with_default_adapters()),
     )
 }
 
@@ -1024,5 +1050,426 @@ mod tests {
         assert!(rt2.find("session-select-work-1").is_some());
         click_key(&mut rt2, "space-work");
         assert!(rt2.find("session-select-work-1").is_none());
+    }
+
+    #[derive(Default)]
+    struct InteractiveFakeState {
+        started: Vec<(String, String)>,
+        sent: Vec<(scroll_core::SessionId, String)>,
+        cancelled: Vec<scroll_core::SessionId>,
+        approvals: Vec<(
+            scroll_core::SessionId,
+            String,
+            scroll_core::ApprovalDecision,
+        )>,
+        events: Vec<scroll_core::SessionEvent>,
+        next_session_num: usize,
+    }
+
+    struct InteractiveFakeAdapter {
+        kind: HarnessKind,
+        interactive_approvals: bool,
+        discovered: Vec<scroll_core::SessionSummary>,
+        state: Arc<std::sync::Mutex<InteractiveFakeState>>,
+    }
+
+    impl HarnessAdapter for InteractiveFakeAdapter {
+        fn kind(&self) -> HarnessKind {
+            self.kind
+        }
+
+        fn detect(&self, _config: &HarnessConfig) -> HarnessAvailability {
+            HarnessAvailability::Available {
+                binary_path: format!("/fake/{}", self.kind.id()),
+                version: Some("1.0.0".into()),
+                endpoint: None,
+            }
+        }
+
+        fn supports_interactive_approvals(&self) -> bool {
+            self.interactive_approvals
+        }
+
+        fn discover_sessions(
+            &self,
+            _config: &HarnessConfig,
+        ) -> scroll_harness::HarnessResult<Vec<scroll_core::SessionSummary>> {
+            Ok(self.discovered.clone())
+        }
+
+        fn start_session(
+            &self,
+            _config: &HarnessConfig,
+            cwd: &str,
+            prompt: &str,
+        ) -> scroll_harness::HarnessResult<scroll_core::SessionSummary> {
+            let mut st = self.state.lock().expect("lock");
+            st.next_session_num += 1;
+            let sid = scroll_core::SessionId::new(format!(
+                "{}-new-{}",
+                self.kind.id(),
+                st.next_session_num
+            ));
+            st.started.push((cwd.to_string(), prompt.to_string()));
+            st.events.push(scroll_core::SessionEvent::UserMessage {
+                session_id: sid.clone(),
+                harness: self.kind,
+                text: prompt.to_string(),
+            });
+            st.events
+                .push(scroll_core::SessionEvent::AssistantMessageDelta {
+                    session_id: sid.clone(),
+                    harness: self.kind,
+                    text: "Starting work...".into(),
+                });
+            Ok(scroll_core::SessionSummary {
+                id: sid,
+                harness: self.kind,
+                title: prompt.to_string(),
+                cwd: Some(cwd.to_string()),
+                status: scroll_core::SessionStatus::Running,
+                updated_at_epoch_ms: Some(1000),
+            })
+        }
+
+        fn send_prompt(
+            &self,
+            _config: &HarnessConfig,
+            session_id: &scroll_core::SessionId,
+            prompt: &str,
+        ) -> scroll_harness::HarnessResult<()> {
+            let mut st = self.state.lock().expect("lock");
+            st.sent.push((session_id.clone(), prompt.to_string()));
+            st.events.push(scroll_core::SessionEvent::UserMessage {
+                session_id: session_id.clone(),
+                harness: self.kind,
+                text: prompt.to_string(),
+            });
+            st.events
+                .push(scroll_core::SessionEvent::AssistantMessageDelta {
+                    session_id: session_id.clone(),
+                    harness: self.kind,
+                    text: format!("Reply to: {prompt}"),
+                });
+            Ok(())
+        }
+
+        fn cancel_turn(
+            &self,
+            _config: &HarnessConfig,
+            session_id: &scroll_core::SessionId,
+        ) -> scroll_harness::HarnessResult<()> {
+            let mut st = self.state.lock().expect("lock");
+            st.cancelled.push(session_id.clone());
+            st.events.push(scroll_core::SessionEvent::StatusChanged {
+                session_id: session_id.clone(),
+                harness: self.kind,
+                status: scroll_core::SessionStatus::Idle,
+            });
+            Ok(())
+        }
+
+        fn respond_approval(
+            &self,
+            _config: &HarnessConfig,
+            session_id: &scroll_core::SessionId,
+            request_id: &str,
+            decision: scroll_core::ApprovalDecision,
+        ) -> scroll_harness::HarnessResult<()> {
+            let mut st = self.state.lock().expect("lock");
+            st.approvals
+                .push((session_id.clone(), request_id.to_string(), decision.clone()));
+            st.events.push(scroll_core::SessionEvent::ApprovalResolved {
+                session_id: session_id.clone(),
+                harness: self.kind,
+                request_id: request_id.to_string(),
+                decision,
+            });
+            Ok(())
+        }
+
+        fn poll_events(&self) -> Vec<scroll_core::SessionEvent> {
+            std::mem::take(&mut self.state.lock().expect("lock").events)
+        }
+    }
+
+    #[test]
+    fn new_session_from_board_starts_routes_to_matching_space_and_opens_session_pane() {
+        use scroll_core::{RoutingRule, ScrollConfig};
+        use scroll_harness::config::save_config;
+        use std::sync::Mutex;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("scroll").join("config.toml");
+
+        let mut cfg = ScrollConfig::default();
+        cfg.set_harness_enabled(HarnessKind::ClaudeCode, true);
+        cfg.set_harness_enabled(HarnessKind::Antigravity, true);
+        cfg.set_harness_enabled(HarnessKind::Codex, false);
+        cfg.routing_rules.push(RoutingRule {
+            space_id: SpaceId::new("work"),
+            directory_prefix: "/Users/dev/work".into(),
+        });
+        save_config(&config_path, &cfg).expect("save config");
+
+        let claude_state = Arc::new(Mutex::new(InteractiveFakeState::default()));
+        let agy_state = Arc::new(Mutex::new(InteractiveFakeState::default()));
+
+        let registry = HarnessRegistry::from_adapters(vec![
+            Box::new(InteractiveFakeAdapter {
+                kind: HarnessKind::ClaudeCode,
+                interactive_approvals: true,
+                discovered: Vec::new(),
+                state: claude_state.clone(),
+            }),
+            Box::new(InteractiveFakeAdapter {
+                kind: HarnessKind::Antigravity,
+                interactive_approvals: false,
+                discovered: Vec::new(),
+                state: agy_state,
+            }),
+        ]);
+
+        let mut rt = build_app_with(config_path, registry)
+            .headless_runtime(WINDOW_SIZE, Env::new(true, 2.0));
+        rt.frame(0.0);
+
+        // Start on Home Board and open the New Session form.
+        assert_eq!(rt.state.core.active_space().id, SpaceId::new("home"));
+        click_key(&mut rt, "new-session-button");
+        assert!(rt.find("new-session-form").is_some());
+
+        // Enabled Harnesses appear in picker; disabled Harness does not.
+        assert!(rt.find("new-session-harness-claude-code").is_some());
+        assert!(rt.find("new-session-harness-antigravity").is_some());
+        assert!(rt.find("new-session-harness-codex").is_none());
+
+        // Pick Claude Code, fill cwd matching Work routing rule and prompt, then submit.
+        click_key(&mut rt, "new-session-harness-claude-code");
+        click_key(&mut rt, "new-session-cwd");
+        type_text(&mut rt, "/Users/dev/work/service");
+        click_key(&mut rt, "new-session-prompt");
+        type_text(&mut rt, "Fix flaky test");
+        click_key(&mut rt, "new-session-submit");
+
+        // Adapter received Start command.
+        {
+            let st = claude_state.lock().expect("lock");
+            assert_eq!(
+                st.started,
+                vec![("/Users/dev/work/service".into(), "Fix flaky test".into())]
+            );
+        }
+
+        // Form closed, routed to Work Board, Session appears in Widget and opens in Session Pane.
+        assert!(rt.find("new-session-form").is_none());
+        assert_eq!(rt.state.core.active_space().id, SpaceId::new("work"));
+        assert!(rt.find("board-work").is_some());
+        assert!(rt.find("session-select-claude-code-new-1").is_some());
+        assert!(rt.find("session-pane-claude-code-new-1").is_some());
+    }
+
+    #[test]
+    fn session_pane_sends_follow_up_resumes_external_session_and_cancels_running_turn() {
+        use scroll_core::{
+            ScrollConfig, SessionId, SessionStatus, SessionSummary, TranscriptEntry,
+        };
+        use scroll_harness::config::save_config;
+        use std::sync::Mutex;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("scroll").join("config.toml");
+
+        let mut cfg = ScrollConfig::default();
+        cfg.set_harness_enabled(HarnessKind::ClaudeCode, true);
+        save_config(&config_path, &cfg).expect("save config");
+
+        let claude_state = Arc::new(Mutex::new(InteractiveFakeState::default()));
+        let ext_id = SessionId::new("ext-1");
+        let registry = HarnessRegistry::from_adapters(vec![Box::new(InteractiveFakeAdapter {
+            kind: HarnessKind::ClaudeCode,
+            interactive_approvals: true,
+            discovered: vec![SessionSummary {
+                id: ext_id.clone(),
+                harness: HarnessKind::ClaudeCode,
+                title: "External session".into(),
+                cwd: Some("/Users/dev/personal/app".into()),
+                status: SessionStatus::Idle,
+                updated_at_epoch_ms: Some(100),
+            }],
+            state: claude_state.clone(),
+        })]);
+
+        let mut rt = build_app_with(config_path, registry)
+            .headless_runtime(WINDOW_SIZE, Env::new(true, 2.0));
+        rt.frame(0.0);
+
+        // Open the idle external Session in the Session Pane.
+        click_key(&mut rt, "session-select-ext-1");
+        assert!(rt.find("session-pane-ext-1").is_some());
+        assert!(rt.find("session-pane-cancel").is_none());
+
+        // Type a follow-up prompt in the composer and click Send.
+        click_key(&mut rt, "session-prompt-input");
+        type_text(&mut rt, "Resume and add tests");
+        click_key(&mut rt, "session-prompt-send");
+
+        // Adapter received send_prompt, Session is Running, transcript streamed, Cancel is visible.
+        {
+            let st = claude_state.lock().expect("lock");
+            assert_eq!(
+                st.sent,
+                vec![(ext_id.clone(), "Resume and add tests".into())]
+            );
+        }
+        let session = rt.state.core.session(&ext_id).expect("session");
+        assert_eq!(session.summary.status, SessionStatus::Running);
+        assert_eq!(session.transcript.len(), 2);
+        assert!(rt.find("session-pane-cancel").is_some());
+
+        // Click Cancel / Stop to interrupt the active turn.
+        click_key(&mut rt, "session-pane-cancel");
+        {
+            let st = claude_state.lock().expect("lock");
+            assert_eq!(st.cancelled, vec![ext_id.clone()]);
+        }
+        let session = rt.state.core.session(&ext_id).expect("session");
+        assert_eq!(session.summary.status, SessionStatus::Idle);
+        assert!(matches!(
+            session.transcript.last(),
+            Some(TranscriptEntry::AssistantMessage {
+                streaming: false,
+                ..
+            })
+        ));
+        assert!(rt.find("session-pane-cancel").is_none());
+    }
+
+    #[test]
+    fn session_pane_approves_denies_and_falls_back_to_passive_indicator_when_unsupported() {
+        use scroll_core::{
+            ApprovalDecision, ApprovalRequest, ScrollConfig, SessionEvent, SessionId,
+            SessionStatus, SessionSummary,
+        };
+        use scroll_harness::config::save_config;
+        use std::sync::Mutex;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("scroll").join("config.toml");
+
+        let mut cfg = ScrollConfig::default();
+        cfg.set_harness_enabled(HarnessKind::ClaudeCode, true);
+        cfg.set_harness_enabled(HarnessKind::Antigravity, true);
+        save_config(&config_path, &cfg).expect("save config");
+
+        let claude_id = SessionId::new("claude-1");
+        let agy_id = SessionId::new("agy-1");
+
+        let claude_state = Arc::new(Mutex::new(InteractiveFakeState {
+            events: vec![
+                SessionEvent::ApprovalRequested(ApprovalRequest {
+                    id: "req-approve".into(),
+                    session_id: claude_id.clone(),
+                    harness: HarnessKind::ClaudeCode,
+                    tool_name: "bash".into(),
+                    summary: "Run cargo test".into(),
+                    command_or_args: Some("cargo test".into()),
+                }),
+                SessionEvent::ApprovalRequested(ApprovalRequest {
+                    id: "req-deny".into(),
+                    session_id: claude_id.clone(),
+                    harness: HarnessKind::ClaudeCode,
+                    tool_name: "bash".into(),
+                    summary: "Delete build cache".into(),
+                    command_or_args: Some("rm -rf target".into()),
+                }),
+            ],
+            ..InteractiveFakeState::default()
+        }));
+
+        let agy_state = Arc::new(Mutex::new(InteractiveFakeState {
+            events: vec![SessionEvent::ApprovalRequested(ApprovalRequest {
+                id: "req-passive".into(),
+                session_id: agy_id.clone(),
+                harness: HarnessKind::Antigravity,
+                tool_name: "deploy".into(),
+                summary: "Run deploy script".into(),
+                command_or_args: Some("./deploy.sh".into()),
+            })],
+            ..InteractiveFakeState::default()
+        }));
+
+        let registry = HarnessRegistry::from_adapters(vec![
+            Box::new(InteractiveFakeAdapter {
+                kind: HarnessKind::ClaudeCode,
+                interactive_approvals: true,
+                discovered: vec![SessionSummary {
+                    id: claude_id.clone(),
+                    harness: HarnessKind::ClaudeCode,
+                    title: "Interactive session".into(),
+                    cwd: Some("/Users/dev/personal/a".into()),
+                    status: SessionStatus::WaitingForApproval,
+                    updated_at_epoch_ms: Some(200),
+                }],
+                state: claude_state.clone(),
+            }),
+            Box::new(InteractiveFakeAdapter {
+                kind: HarnessKind::Antigravity,
+                interactive_approvals: false,
+                discovered: vec![SessionSummary {
+                    id: agy_id.clone(),
+                    harness: HarnessKind::Antigravity,
+                    title: "Passive approval session".into(),
+                    cwd: Some("/Users/dev/personal/b".into()),
+                    status: SessionStatus::WaitingForApproval,
+                    updated_at_epoch_ms: Some(100),
+                }],
+                state: agy_state,
+            }),
+        ]);
+
+        let mut rt = build_app_with(config_path, registry)
+            .headless_runtime(WINDOW_SIZE, Env::new(true, 2.0));
+        rt.frame(0.0);
+
+        // Open interactive Claude Code Session: inline Approve & Deny buttons render.
+        click_key(&mut rt, "session-select-claude-1");
+        assert!(rt.find("approval-approve-req-approve").is_some());
+        assert!(rt.find("approval-deny-req-approve").is_some());
+        assert!(rt.find("approval-passive-req-approve").is_none());
+
+        // Approve the first request and Deny the second request.
+        click_key(&mut rt, "approval-approve-req-approve");
+        assert!(rt.find("approval-approve-req-approve").is_none());
+        click_key(&mut rt, "approval-deny-req-deny");
+        assert!(rt.find("approval-deny-req-deny").is_none());
+
+        {
+            let st = claude_state.lock().expect("lock");
+            assert_eq!(
+                st.approvals,
+                vec![
+                    (
+                        claude_id.clone(),
+                        "req-approve".into(),
+                        ApprovalDecision::ApproveOnce,
+                    ),
+                    (
+                        claude_id.clone(),
+                        "req-deny".into(),
+                        ApprovalDecision::Deny { reason: None },
+                    ),
+                ]
+            );
+        }
+        let claude_sess = rt.state.core.session(&claude_id).expect("claude session");
+        assert!(claude_sess.pending_approvals.is_empty());
+        assert_eq!(claude_sess.summary.status, SessionStatus::Running);
+
+        // Open non-interactive Antigravity Session: passive fallback indicator only, no buttons.
+        click_key(&mut rt, "session-select-agy-1");
+        assert!(rt.find("approval-approve-req-passive").is_none());
+        assert!(rt.find("approval-deny-req-passive").is_none());
+        assert!(rt.find("approval-passive-req-passive").is_some());
     }
 }
