@@ -1,0 +1,436 @@
+#![forbid(unsafe_code)]
+
+use rune::tok::{self, TextStyle, motion, radius, space, type_};
+use rune::{
+    Align, App, AppSpec, Color, ColorScheme, Cx, El, Key, KeyEvent, Tx, WindowOptions, col, el,
+    oklch, row, text,
+};
+use scroll_core::{AppState, Pane, Space, SpaceAccent, Widget};
+
+const WINDOW_SIZE: (f32, f32) = (1280.0, 800.0);
+const MIN_WINDOW_SIZE: (f32, f32) = (800.0, 520.0);
+const HEADING_TYPE: TextStyle = TextStyle::new(22.0, 650.0);
+const METRIC_TYPE: TextStyle = TextStyle::new(20.0, 600.0);
+
+fn accent_color(accent: SpaceAccent) -> Color {
+    match accent {
+        SpaceAccent::Amber => oklch(0.76, 0.15, 65.0),
+        SpaceAccent::Indigo => oklch(0.68, 0.16, 265.0),
+    }
+}
+
+fn handle_key_capture(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    match &ev.key {
+        Key::Command(c) if ('1'..='9').contains(c) && !ev.mods.shift && !ev.mods.alt => {
+            let index = (*c as usize) - ('1' as usize);
+            s.select_space_by_index(index);
+            true
+        }
+        Key::Command('[') if !ev.mods.shift && !ev.mods.alt => {
+            s.prev_space();
+            true
+        }
+        Key::Command(']') if !ev.mods.shift && !ev.mods.alt => {
+            s.next_space();
+            true
+        }
+        Key::Tab if ev.mods.ctrl && !ev.mods.alt => {
+            if ev.mods.shift {
+                s.prev_space();
+            } else {
+                s.next_space();
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
+    let t = tok::theme(true);
+    let active = s.active_space();
+    let accent = accent_color(active.accent);
+
+    row()
+        .key("scroll-root")
+        .w_full()
+        .h_full()
+        .fill(t.bg)
+        .child(space_rail(s, t))
+        .child(board_surface(active, accent, t))
+}
+
+fn space_rail(s: &AppState, t: tok::Theme) -> El {
+    let mut rail = col()
+        .key("space-rail")
+        .role("tablist")
+        .label("Spaces")
+        .w(84.0)
+        .h_full()
+        .padding(space::S3)
+        .gap(space::S3)
+        .fill(t.card)
+        .border(1.0, t.card_border);
+
+    let brand = col()
+        .key("brand-mark")
+        .w_full()
+        .center()
+        .py(space::S2)
+        .gap(4.0)
+        .child(
+            text("SCROLL")
+                .key("brand-label")
+                .font(type_::MONO_CAPTION.mono())
+                .color(t.text_secondary),
+        );
+
+    rail = rail.child(brand);
+
+    for (index, sp) in s.spaces().iter().enumerate() {
+        let selected = index == s.active_index();
+        let accent = accent_color(sp.accent);
+        let shortcut = format!("⌘{}", index + 1);
+
+        let badge = el()
+            .key(format!("space-badge-{}", sp.id.as_str()))
+            .size(40.0, 40.0)
+            .center()
+            .radius(radius::MD)
+            .fill(if selected {
+                accent.alpha(0.22)
+            } else {
+                t.control_track
+            })
+            .border(
+                if selected { 1.5 } else { 1.0 },
+                if selected { accent } else { t.card_border },
+            )
+            .motion(motion::SNAPPY)
+            .child(
+                text(sp.badge.as_str())
+                    .key("letter")
+                    .font(type_::TITLE)
+                    .color(if selected { accent } else { t.text_secondary })
+                    .a11y_hidden(),
+            );
+
+        let item = col()
+            .key(format!("space-{}", sp.id.as_str()))
+            .role("tab")
+            .label(format!("{} Space", sp.name))
+            .checked(selected)
+            .focusable(true)
+            .w_full()
+            .center()
+            .py(space::S2)
+            .gap(4.0)
+            .radius(radius::MD)
+            .hover(if selected {
+                Color::TRANSPARENT
+            } else {
+                t.hover
+            })
+            .on_press(move |state: &mut AppState| {
+                state.select_space_by_index(index);
+            })
+            .child(badge)
+            .child(
+                text(sp.name.as_str())
+                    .key("name")
+                    .font(type_::LABEL)
+                    .color(if selected { t.text } else { t.text_secondary })
+                    .a11y_hidden(),
+            )
+            .child(
+                text(shortcut)
+                    .key("shortcut")
+                    .font(type_::MONO_CAPTION.mono())
+                    .color(t.text_secondary.alpha(0.75))
+                    .a11y_hidden(),
+            );
+
+        rail = rail.child(item);
+    }
+
+    rail
+}
+
+fn board_surface(active: &Space, accent: Color, t: tok::Theme) -> El {
+    let header = row()
+        .key("board-header")
+        .w_full()
+        .center_y()
+        .gap(space::S3)
+        .child(
+            el().key("board-accent-dot")
+                .size(10.0, 10.0)
+                .radius(5.0)
+                .fill(accent)
+                .motion(motion::SNAPPY)
+                .a11y_hidden(),
+        )
+        .child(
+            col()
+                .key("board-heading")
+                .grow(1.0)
+                .gap(2.0)
+                .child(
+                    text(active.name.as_str())
+                        .key("board-title")
+                        .font(HEADING_TYPE)
+                        .color(t.text),
+                )
+                .child(
+                    text(format!(
+                        "{} Space · {} widgets · {} pane",
+                        active.name,
+                        active.board.widgets.len(),
+                        active.board.panes.len()
+                    ))
+                    .key("board-subtitle")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+                ),
+        )
+        .child(
+            el().key("shortcut-hint")
+                .px(space::S3)
+                .py(space::S1)
+                .radius(radius::SM)
+                .fill(accent.alpha(0.14))
+                .border(1.0, accent.alpha(0.35))
+                .child(
+                    text("⌘1 / ⌘2 · ⌃Tab · ⌘[ / ⌘]")
+                        .key("shortcut-hint-text")
+                        .font(type_::MONO_CAPTION.mono())
+                        .color(accent),
+                ),
+        );
+
+    let mut widgets_row = row().key("board-widgets").w_full().gap(16.0);
+    for widget in &active.board.widgets {
+        widgets_row = widgets_row.child(widget_card(widget, accent, t));
+    }
+
+    let mut panes_col = col()
+        .key("board-panes")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(16.0);
+    for pane in &active.board.panes {
+        panes_col = panes_col.child(pane_surface(pane, accent, t));
+    }
+
+    col()
+        .key(format!("board-{}", active.id.as_str()))
+        .grow(1.0)
+        .h_full()
+        .min_h(0.0)
+        .padding(space::S6)
+        .gap(20.0)
+        .child(header)
+        .child(widgets_row)
+        .child(panes_col)
+}
+
+fn widget_card(widget: &Widget, accent: Color, t: tok::Theme) -> El {
+    col()
+        .key(format!("widget-{}", widget.id.as_str()))
+        .grow(1.0)
+        .padding(16.0)
+        .gap(space::S2)
+        .radius(radius::MD)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .child(
+            row()
+                .key("widget-header")
+                .w_full()
+                .center_y()
+                .gap(space::S2)
+                .child(
+                    el().key("widget-dot")
+                        .size(6.0, 6.0)
+                        .radius(3.0)
+                        .fill(accent)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(widget.title.as_str())
+                        .key("widget-title")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                ),
+        )
+        .child(
+            text(widget.value.as_str())
+                .key("widget-value")
+                .font(METRIC_TYPE)
+                .color(t.text),
+        )
+        .child(
+            text(widget.detail.as_str())
+                .key("widget-detail")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        )
+}
+
+fn pane_surface(pane: &Pane, accent: Color, t: tok::Theme) -> El {
+    let header = row()
+        .key("pane-header")
+        .w_full()
+        .px(16.0)
+        .py(space::S3)
+        .center_y()
+        .gap(space::S2)
+        .border(1.0, t.card_border)
+        .child(
+            text(pane.title.as_str())
+                .key("pane-title")
+                .font(type_::TITLE)
+                .color(t.text),
+        )
+        .child(
+            text(pane.subtitle.as_str())
+                .key("pane-subtitle")
+                .font(type_::MONO_CAPTION.mono())
+                .color(accent)
+                .align(Align::End)
+                .grow(1.0),
+        );
+
+    let body = col()
+        .key("pane-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .center()
+        .padding(space::S6)
+        .child(
+            text(pane.placeholder.as_str())
+                .key("pane-placeholder")
+                .font(type_::BODY)
+                .color(t.text_secondary),
+        );
+
+    col()
+        .key(format!("pane-{}", pane.id.as_str()))
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .radius(radius::MD)
+        .fill(t.card)
+        .border(1.0, accent.alpha(0.30))
+        .child(header)
+        .child(body)
+}
+
+fn build_app() -> App<AppState> {
+    let spec = AppSpec::<AppState> {
+        scenes: &[
+            ("home", |_| {}),
+            ("work", |s| {
+                s.select_space_by_index(1);
+            }),
+        ],
+        ..AppSpec::new("Scroll", WINDOW_SIZE, AppState::default, view)
+    };
+
+    App::new(spec)
+        .color_scheme(ColorScheme::Dark)
+        .window_options(WindowOptions {
+            min_size: Some(MIN_WINDOW_SIZE),
+            resizable: true,
+            ..Default::default()
+        })
+        .on_key_capture(handle_key_capture)
+}
+
+fn main() {
+    rune::prewarm_gpu();
+    rune::set_app_id("dev.scroll.app");
+    build_app().run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Mods, Runtime};
+    use scroll_core::SpaceId;
+
+    fn test_runtime() -> Runtime<AppState> {
+        let mut rt = build_app().headless_runtime(WINDOW_SIZE, Env::new(true, 2.0));
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn launches_in_home_space_and_clicking_work_switches_board() {
+        let mut rt = test_runtime();
+
+        assert_eq!(rt.state.active_space().id, SpaceId::new("home"));
+        assert!(rt.find("board-home").is_some());
+        assert!(rt.find("widget-home-focus").is_some());
+        assert!(rt.find("pane-home-primary").is_some());
+        assert!(rt.find("board-work").is_none());
+
+        let (x, y) = rt.find("space-work").expect("Work Space button in rail");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.active_space().id, SpaceId::new("work"));
+        assert!(rt.find("board-work").is_some());
+        assert!(rt.find("widget-work-sprint").is_some());
+        assert!(rt.find("pane-work-primary").is_some());
+        assert!(rt.find("board-home").is_none());
+    }
+
+    #[test]
+    fn keyboard_shortcuts_switch_and_wrap_spaces() {
+        let mut rt = test_runtime();
+
+        // Cmd+2 switches to Work.
+        rt.key(KeyEvent {
+            key: Key::Command('2'),
+            mods: Mods { cmd: true, ..Mods::default() },
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.active_space().id, SpaceId::new("work"));
+
+        // Out-of-range Cmd+9 is a silent no-op.
+        rt.key(KeyEvent {
+            key: Key::Command('9'),
+            mods: Mods { cmd: true, ..Mods::default() },
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.active_space().id, SpaceId::new("work"));
+
+        // Ctrl+Tab wraps from Work back to Home.
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods { ctrl: true, ..Mods::default() },
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.active_space().id, SpaceId::new("home"));
+
+        // Cmd+[ wraps backwards from Home to Work.
+        rt.key(KeyEvent {
+            key: Key::Command('['),
+            mods: Mods { cmd: true, ..Mods::default() },
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.active_space().id, SpaceId::new("work"));
+
+        // Cmd+] wraps forwards from Work to Home.
+        rt.key(KeyEvent {
+            key: Key::Command(']'),
+            mods: Mods { cmd: true, ..Mods::default() },
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.active_space().id, SpaceId::new("home"));
+    }
+}

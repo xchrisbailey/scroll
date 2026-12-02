@@ -1,0 +1,13 @@
+[package]
+name = "scroll-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "scroll"
+path = "src/main.rs"
+
+[dependencies]
+scroll-core.workspace = true
+rune.workspace = true
