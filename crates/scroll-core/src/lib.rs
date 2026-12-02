@@ -286,12 +286,13 @@ impl AppState {
 
     pub fn apply_session_event(&mut self, event: SessionEvent) -> bool {
         match event {
-            SessionEvent::SessionDiscovered(summary) => {
+            SessionEvent::SessionDiscovered(mut summary) => {
                 let space_id = self
                     .config
                     .route_session(&summary.id, summary.cwd.as_deref());
                 match self.sessions.get_mut(&summary.id) {
                     Some(existing) => {
+                        summary.status = merge_discovered_status(existing, summary.status);
                         let changed = existing.summary != summary || existing.space_id != space_id;
                         if let SessionStatus::Error { message } = &summary.status {
                             existing.last_error = Some(message.clone());
@@ -687,6 +688,25 @@ pub fn default_spaces() -> Vec<Space> {
             },
         },
     ]
+}
+
+fn merge_discovered_status(existing: &Session, incoming: SessionStatus) -> SessionStatus {
+    let awaiting_approval = !existing.pending_approvals.is_empty()
+        || matches!(existing.summary.status, SessionStatus::WaitingForApproval);
+    if awaiting_approval {
+        return match incoming {
+            SessionStatus::Error { .. } => incoming,
+            _ => SessionStatus::WaitingForApproval,
+        };
+    }
+
+    if matches!(existing.summary.status, SessionStatus::Running)
+        && matches!(incoming, SessionStatus::Idle)
+    {
+        return SessionStatus::Running;
+    }
+
+    incoming
 }
 
 #[cfg(test)]
@@ -1209,6 +1229,97 @@ mod tests {
                 text: "Partial response...".into(),
                 streaming: false,
             }]
+        );
+    }
+
+    #[test]
+    fn session_discovered_idle_does_not_clobber_live_running_or_waiting_for_approval() {
+        let mut state = AppState::default();
+        let mut config = ScrollConfig::default();
+        config.set_harness_enabled(HarnessKind::ClaudeCode, true);
+        state.set_config(config);
+
+        let sid = SessionId::new("sess-live");
+        state.apply_session_event(SessionEvent::SessionDiscovered(SessionSummary {
+            id: sid.clone(),
+            harness: HarnessKind::ClaudeCode,
+            title: "Live task".into(),
+            cwd: Some("/Users/dev/work/app".into()),
+            status: SessionStatus::Running,
+            updated_at_epoch_ms: Some(100),
+        }));
+
+        // Background poll reports stale Idle — live Running status must be preserved.
+        state.apply_session_event(SessionEvent::SessionDiscovered(SessionSummary {
+            id: sid.clone(),
+            harness: HarnessKind::ClaudeCode,
+            title: "Live task".into(),
+            cwd: Some("/Users/dev/work/app".into()),
+            status: SessionStatus::Idle,
+            updated_at_epoch_ms: Some(101),
+        }));
+        assert_eq!(
+            state.session(&sid).expect("session").summary.status,
+            SessionStatus::Running
+        );
+
+        // Approval requested transitions to WaitingForApproval with a pending approval.
+        state.apply_session_event(SessionEvent::ApprovalRequested(ApprovalRequest {
+            id: "req-1".into(),
+            session_id: sid.clone(),
+            harness: HarnessKind::ClaudeCode,
+            tool_name: "Bash".into(),
+            summary: "cargo test".into(),
+            command_or_args: Some("cargo test".into()),
+        }));
+        assert_eq!(
+            state.session(&sid).expect("session").summary.status,
+            SessionStatus::WaitingForApproval
+        );
+
+        // Stale Idle or Running discovery poll must not overwrite WaitingForApproval.
+        state.apply_session_event(SessionEvent::SessionDiscovered(SessionSummary {
+            id: sid.clone(),
+            harness: HarnessKind::ClaudeCode,
+            title: "Live task".into(),
+            cwd: Some("/Users/dev/work/app".into()),
+            status: SessionStatus::Idle,
+            updated_at_epoch_ms: Some(102),
+        }));
+        assert_eq!(
+            state.session(&sid).expect("session").summary.status,
+            SessionStatus::WaitingForApproval
+        );
+
+        state.apply_session_event(SessionEvent::SessionDiscovered(SessionSummary {
+            id: sid.clone(),
+            harness: HarnessKind::ClaudeCode,
+            title: "Live task".into(),
+            cwd: Some("/Users/dev/work/app".into()),
+            status: SessionStatus::Running,
+            updated_at_epoch_ms: Some(103),
+        }));
+        assert_eq!(
+            state.session(&sid).expect("session").summary.status,
+            SessionStatus::WaitingForApproval
+        );
+
+        // Higher-priority Error status from discovery still updates.
+        state.apply_session_event(SessionEvent::SessionDiscovered(SessionSummary {
+            id: sid.clone(),
+            harness: HarnessKind::ClaudeCode,
+            title: "Live task".into(),
+            cwd: Some("/Users/dev/work/app".into()),
+            status: SessionStatus::Error {
+                message: "process crashed".into(),
+            },
+            updated_at_epoch_ms: Some(104),
+        }));
+        assert_eq!(
+            state.session(&sid).expect("session").summary.status,
+            SessionStatus::Error {
+                message: "process crashed".into(),
+            }
         );
     }
 }

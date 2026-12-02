@@ -1,68 +1,45 @@
-use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::env;
-use std::io::{BufRead, BufReader, Write};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{Arc, Mutex};
-use std::thread;
+use std::process::Command;
+use std::sync::Mutex;
 
 use scroll_core::{
-    ApprovalDecision, ApprovalRequest, HarnessAvailability, HarnessConfig, HarnessKind,
-    SessionEvent, SessionId, SessionStatus, SessionSummary,
+    ApprovalDecision, HarnessAvailability, HarnessConfig, HarnessKind, SessionEvent, SessionId,
+    SessionStatus, SessionSummary,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::acp::{AcpClientManager, AcpCompletionStatus, AcpConfig};
 use crate::detect::detect_harness;
+use crate::util::{compact_title, http_get_json, http_post_json};
 use crate::{HarnessAdapter, HarnessError, HarnessResult};
+
+const MAX_HYDRATED_TRANSCRIPT_EVENTS: usize = 40;
+
+const ANTIGRAVITY_ACP_CONFIG: AcpConfig = AcpConfig {
+    harness: HarnessKind::Antigravity,
+    launch_args: &["acp", "--stdio"],
+    default_title: "Antigravity Session",
+    completion_status: AcpCompletionStatus::Completed,
+    kill_on_cancel: false,
+};
 
 /// Live Harness adapter for Antigravity (`agy` / `antigravity`), discovering local
 /// Sessions and driving interactive Sessions over Antigravity's ACP stdio protocol.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct AntigravityAdapter {
     data_dir: Option<PathBuf>,
-    state: Arc<Mutex<AdapterState>>,
+    acp: AcpClientManager,
+    hydrated_sessions: Mutex<HashSet<SessionId>>,
 }
 
-#[derive(Debug, Default)]
-struct AdapterState {
-    events: Vec<SessionEvent>,
-    sessions: BTreeMap<SessionId, ActiveAcpSession>,
-    discovered_cwds: BTreeMap<SessionId, String>,
-}
-
-#[derive(Debug)]
-struct ActiveAcpSession {
-    child: Child,
-    stdin: ChildStdin,
-    next_req_id: u64,
-    pending_approvals: BTreeMap<String, PendingPermission>,
-}
-
-#[derive(Debug, Clone)]
-struct PendingPermission {
-    rpc_id: Value,
-    options: Vec<PermissionOption>,
-}
-
-#[derive(Debug, Clone)]
-struct PermissionOption {
-    option_id: String,
-    kind: String,
-}
-
-impl Drop for ActiveAcpSession {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-impl Drop for AntigravityAdapter {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.state.lock() {
-            guard.sessions.clear();
-        }
+impl Default for AntigravityAdapter {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -70,19 +47,21 @@ impl AntigravityAdapter {
     pub fn new() -> Self {
         Self {
             data_dir: None,
-            state: Arc::new(Mutex::new(AdapterState::default())),
+            acp: AcpClientManager::new(ANTIGRAVITY_ACP_CONFIG),
+            hydrated_sessions: Mutex::new(HashSet::new()),
         }
     }
 
     pub fn with_data_dir(data_dir: PathBuf) -> Self {
         Self {
             data_dir: Some(data_dir),
-            state: Arc::new(Mutex::new(AdapterState::default())),
+            acp: AcpClientManager::new(ANTIGRAVITY_ACP_CONFIG),
+            hydrated_sessions: Mutex::new(HashSet::new()),
         }
     }
 
     pub fn acp_launch_args() -> &'static [&'static str] {
-        &["acp", "--stdio"]
+        ANTIGRAVITY_ACP_CONFIG.launch_args
     }
 
     fn resolve_data_dir(&self) -> Option<PathBuf> {
@@ -94,6 +73,19 @@ impl AntigravityAdapter {
             return None;
         }
         Some(PathBuf::from(home).join(".gemini").join("antigravity-cli"))
+    }
+
+    fn discover_from_http(&self, endpoint: &str) -> Option<Vec<SessionSummary>> {
+        let payload = http_get_json(endpoint, "/conversations")
+            .or_else(|_| {
+                http_post_json(
+                    endpoint,
+                    "/ConversationService/ListConversations",
+                    &json!({}),
+                )
+            })
+            .ok()?;
+        parse_http_conversations(&payload)
     }
 
     fn discover_from_summaries_db(&self) -> Option<Vec<SessionSummary>> {
@@ -117,12 +109,31 @@ impl AntigravityAdapter {
         Some(parse_conversations_list_output(&stdout))
     }
 
-    fn record_discovered_cwds(&self, sessions: &[SessionSummary]) {
-        if let Ok(mut guard) = self.state.lock() {
-            for s in sessions {
-                if let Some(cwd) = &s.cwd {
-                    guard.discovered_cwds.insert(s.id.clone(), cwd.clone());
-                }
+    fn hydrate_external_transcripts(&self, sessions: &[SessionSummary]) {
+        let Some(data_dir) = self.resolve_data_dir() else {
+            return;
+        };
+        let mut hydrated = match self.hydrated_sessions.lock() {
+            Ok(guard) => guard,
+            Err(_) => return,
+        };
+        for session in sessions {
+            if !hydrated.insert(session.id.clone()) {
+                continue;
+            }
+            let transcript_path = data_dir
+                .join("brain")
+                .join(session.id.as_str())
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl");
+            if !transcript_path.is_file() {
+                continue;
+            }
+            let events = parse_transcript_jsonl(&session.id, &transcript_path);
+            if !events.is_empty() {
+                let start = events.len().saturating_sub(MAX_HYDRATED_TRANSCRIPT_EVENTS);
+                self.acp.push_events(events[start..].iter().cloned());
             }
         }
     }
@@ -142,15 +153,26 @@ impl HarnessAdapter for AntigravityAdapter {
     }
 
     fn discover_sessions(&self, config: &HarnessConfig) -> HarnessResult<Vec<SessionSummary>> {
-        if let Some(sessions) = self.discover_from_summaries_db() {
-            self.record_discovered_cwds(&sessions);
-            return Ok(sessions);
-        }
-        if let Some(sessions) = self.discover_from_cli(config) {
-            self.record_discovered_cwds(&sessions);
-            return Ok(sessions);
-        }
-        Ok(Vec::new())
+        let mut sessions = if let Some(endpoint) = config
+            .endpoint_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.discover_from_http(endpoint)
+                .or_else(|| self.discover_from_summaries_db())
+                .or_else(|| self.discover_from_cli(config))
+                .unwrap_or_default()
+        } else {
+            self.discover_from_summaries_db()
+                .or_else(|| self.discover_from_cli(config))
+                .unwrap_or_default()
+        };
+
+        self.acp.record_discovered_cwds(&sessions);
+        self.hydrate_external_transcripts(&sessions);
+        self.acp.overlay_live_sessions(&mut sessions);
+        Ok(sessions)
     }
 
     fn start_session(
@@ -164,74 +186,11 @@ impl HarnessAdapter for AntigravityAdapter {
                 harness: HarnessKind::Antigravity,
                 reason: "Antigravity binary ('agy' / 'antigravity') not found".into(),
             })?;
-
-        let (mut child, mut stdin, mut reader) = spawn_acp_process(&binary, Some(cwd))?;
-
-        if let Err(err) = acp_initialize(&mut stdin, &mut reader, 1) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(err);
+        let summary = self.acp.start_session(&binary, cwd, prompt)?;
+        if let Ok(mut hydrated) = self.hydrated_sessions.lock() {
+            hydrated.insert(summary.id.clone());
         }
-
-        let session_id_str = match acp_session_new(&mut stdin, &mut reader, 2, cwd) {
-            Ok(id) => id,
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(err);
-            }
-        };
-        let session_id = SessionId::new(session_id_str);
-
-        let prompt_req = json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "session/prompt",
-            "params": {
-                "sessionId": session_id.as_str(),
-                "prompt": [{ "type": "text", "text": prompt }],
-            }
-        });
-        if let Err(err) = write_json_line(&mut stdin, &prompt_req) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(err);
-        }
-
-        {
-            let mut guard = self
-                .state
-                .lock()
-                .map_err(|_| HarnessError::Protocol("adapter state lock poisoned".into()))?;
-            guard.events.push(SessionEvent::UserMessage {
-                session_id: session_id.clone(),
-                harness: HarnessKind::Antigravity,
-                text: prompt.to_string(),
-            });
-            guard
-                .discovered_cwds
-                .insert(session_id.clone(), cwd.to_string());
-            guard.sessions.insert(
-                session_id.clone(),
-                ActiveAcpSession {
-                    child,
-                    stdin,
-                    next_req_id: 4,
-                    pending_approvals: BTreeMap::new(),
-                },
-            );
-        }
-
-        spawn_acp_reader_thread(Arc::clone(&self.state), session_id.clone(), reader);
-
-        Ok(SessionSummary {
-            id: session_id,
-            harness: HarnessKind::Antigravity,
-            title: select_title(prompt, "", "Antigravity Session"),
-            cwd: Some(cwd.to_string()),
-            status: SessionStatus::Running,
-            updated_at_epoch_ms: None,
-        })
+        Ok(summary)
     }
 
     fn send_prompt(
@@ -240,119 +199,20 @@ impl HarnessAdapter for AntigravityAdapter {
         session_id: &SessionId,
         prompt: &str,
     ) -> HarnessResult<()> {
-        let needs_spawn = {
-            let guard = self
-                .state
-                .lock()
-                .map_err(|_| HarnessError::Protocol("adapter state lock poisoned".into()))?;
-            !guard.sessions.contains_key(session_id)
-        };
-
-        if needs_spawn {
-            let binary =
+        self.acp.send_prompt(
+            || {
                 resolve_antigravity_binary(config).ok_or_else(|| HarnessError::Unavailable {
                     harness: HarnessKind::Antigravity,
                     reason: "Antigravity binary ('agy' / 'antigravity') not found".into(),
-                })?;
-            let cwd = {
-                let guard = self
-                    .state
-                    .lock()
-                    .map_err(|_| HarnessError::Protocol("adapter state lock poisoned".into()))?;
-                guard.discovered_cwds.get(session_id).cloned()
-            };
-            let cwd_str = cwd
-                .as_deref()
-                .filter(|dir| Path::new(dir).is_dir())
-                .unwrap_or(".");
-            let (mut child, mut stdin, mut reader) = spawn_acp_process(&binary, Some(cwd_str))?;
-
-            if let Err(err) = acp_initialize(&mut stdin, &mut reader, 1) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(err);
-            }
-
-            if let Err(err) =
-                acp_session_load(&mut stdin, &mut reader, 2, session_id.as_str(), cwd_str)
-            {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(err);
-            }
-
-            {
-                let mut guard = self
-                    .state
-                    .lock()
-                    .map_err(|_| HarnessError::Protocol("adapter state lock poisoned".into()))?;
-                guard.sessions.insert(
-                    session_id.clone(),
-                    ActiveAcpSession {
-                        child,
-                        stdin,
-                        next_req_id: 3,
-                        pending_approvals: BTreeMap::new(),
-                    },
-                );
-            }
-            spawn_acp_reader_thread(Arc::clone(&self.state), session_id.clone(), reader);
-        }
-
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| HarnessError::Protocol("adapter state lock poisoned".into()))?;
-        let active = guard.sessions.get_mut(session_id).ok_or_else(|| {
-            HarnessError::Protocol(format!(
-                "ACP session '{}' is not active",
-                session_id.as_str()
-            ))
-        })?;
-        let req_id = active.next_req_id;
-        active.next_req_id += 1;
-
-        let req = json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "method": "session/prompt",
-            "params": {
-                "sessionId": session_id.as_str(),
-                "prompt": [{ "type": "text", "text": prompt }],
-            }
-        });
-        write_json_line(&mut active.stdin, &req)?;
-
-        guard.events.push(SessionEvent::UserMessage {
-            session_id: session_id.clone(),
-            harness: HarnessKind::Antigravity,
-            text: prompt.to_string(),
-        });
-        guard.events.push(SessionEvent::StatusChanged {
-            session_id: session_id.clone(),
-            harness: HarnessKind::Antigravity,
-            status: SessionStatus::Running,
-        });
-        Ok(())
+                })
+            },
+            session_id,
+            prompt,
+        )
     }
 
     fn cancel_turn(&self, _config: &HarnessConfig, session_id: &SessionId) -> HarnessResult<()> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| HarnessError::Protocol("adapter state lock poisoned".into()))?;
-        let Some(active) = guard.sessions.get_mut(session_id) else {
-            return Ok(());
-        };
-        let notification = json!({
-            "jsonrpc": "2.0",
-            "method": "session/cancel",
-            "params": {
-                "sessionId": session_id.as_str(),
-            }
-        });
-        write_json_line(&mut active.stdin, &notification)?;
-        Ok(())
+        self.acp.cancel_turn(session_id)
     }
 
     fn respond_approval(
@@ -362,566 +222,12 @@ impl HarnessAdapter for AntigravityAdapter {
         request_id: &str,
         decision: ApprovalDecision,
     ) -> HarnessResult<()> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| HarnessError::Protocol("adapter state lock poisoned".into()))?;
-        let active = guard.sessions.get_mut(session_id).ok_or_else(|| {
-            HarnessError::Protocol(format!(
-                "ACP session '{}' is not active",
-                session_id.as_str()
-            ))
-        })?;
-        let pending = active.pending_approvals.remove(request_id).ok_or_else(|| {
-            HarnessError::Protocol(format!(
-                "No pending ACP permission request '{request_id}' for session '{}'",
-                session_id.as_str()
-            ))
-        })?;
-
-        let outcome = build_permission_outcome(&pending.options, &decision);
-        let response = json!({
-            "jsonrpc": "2.0",
-            "id": pending.rpc_id,
-            "result": {
-                "outcome": outcome,
-            }
-        });
-        write_json_line(&mut active.stdin, &response)?;
-
-        guard.events.push(SessionEvent::ApprovalResolved {
-            session_id: session_id.clone(),
-            harness: HarnessKind::Antigravity,
-            request_id: request_id.to_string(),
-            decision,
-        });
-        guard.events.push(SessionEvent::StatusChanged {
-            session_id: session_id.clone(),
-            harness: HarnessKind::Antigravity,
-            status: SessionStatus::Running,
-        });
-        Ok(())
+        self.acp.respond_approval(session_id, request_id, decision)
     }
 
     fn poll_events(&self) -> Vec<SessionEvent> {
-        match self.state.lock() {
-            Ok(mut guard) => std::mem::take(&mut guard.events),
-            Err(_) => Vec::new(),
-        }
+        self.acp.poll_events()
     }
-}
-
-fn spawn_acp_process(
-    binary: &str,
-    cwd: Option<&str>,
-) -> HarnessResult<(Child, ChildStdin, BufReader<std::process::ChildStdout>)> {
-    let mut cmd = Command::new(binary);
-    cmd.args(AntigravityAdapter::acp_launch_args())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    if let Some(dir) = cwd
-        && Path::new(dir).is_dir()
-    {
-        cmd.current_dir(dir);
-    }
-    let mut child = cmd.spawn()?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| HarnessError::Protocol("failed to capture ACP stdin".into()))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| HarnessError::Protocol("failed to capture ACP stdout".into()))?;
-    Ok((child, stdin, BufReader::new(stdout)))
-}
-
-fn write_json_line(stdin: &mut ChildStdin, payload: &Value) -> HarnessResult<()> {
-    let serialized = serde_json::to_string(payload)
-        .map_err(|err| HarnessError::Protocol(format!("failed to serialize JSON-RPC: {err}")))?;
-    stdin.write_all(serialized.as_bytes())?;
-    stdin.write_all(b"\n")?;
-    stdin.flush()?;
-    Ok(())
-}
-
-fn read_response_for_id(
-    reader: &mut BufReader<std::process::ChildStdout>,
-    expected_id: u64,
-) -> HarnessResult<Value> {
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let read = reader.read_line(&mut line)?;
-        if read == 0 {
-            return Err(HarnessError::Protocol(format!(
-                "ACP server exited before responding to request {expected_id}"
-            )));
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        if msg.get("id").and_then(Value::as_u64) == Some(expected_id) && msg.get("method").is_none()
-        {
-            if let Some(err) = msg.get("error") {
-                let message = err
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("ACP JSON-RPC error");
-                return Err(HarnessError::Protocol(message.to_string()));
-            }
-            return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
-        }
-    }
-}
-
-fn acp_initialize(
-    stdin: &mut ChildStdin,
-    reader: &mut BufReader<std::process::ChildStdout>,
-    req_id: u64,
-) -> HarnessResult<()> {
-    let req = json!({
-        "jsonrpc": "2.0",
-        "id": req_id,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": 1,
-            "clientCapabilities": {},
-            "clientInfo": {
-                "name": "scroll",
-                "version": env!("CARGO_PKG_VERSION"),
-            }
-        }
-    });
-    write_json_line(stdin, &req)?;
-    let _ = read_response_for_id(reader, req_id)?;
-    Ok(())
-}
-
-fn acp_session_new(
-    stdin: &mut ChildStdin,
-    reader: &mut BufReader<std::process::ChildStdout>,
-    req_id: u64,
-    cwd: &str,
-) -> HarnessResult<String> {
-    let req = json!({
-        "jsonrpc": "2.0",
-        "id": req_id,
-        "method": "session/new",
-        "params": {
-            "cwd": cwd,
-            "mcpServers": [],
-        }
-    });
-    write_json_line(stdin, &req)?;
-    let result = read_response_for_id(reader, req_id)?;
-    result
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| HarnessError::Protocol("ACP session/new missing sessionId".into()))
-}
-
-fn acp_session_load(
-    stdin: &mut ChildStdin,
-    reader: &mut BufReader<std::process::ChildStdout>,
-    req_id: u64,
-    session_id: &str,
-    cwd: &str,
-) -> HarnessResult<()> {
-    let req = json!({
-        "jsonrpc": "2.0",
-        "id": req_id,
-        "method": "session/load",
-        "params": {
-            "sessionId": session_id,
-            "cwd": cwd,
-            "mcpServers": [],
-        }
-    });
-    write_json_line(stdin, &req)?;
-    match read_response_for_id(reader, req_id) {
-        Ok(_) => Ok(()),
-        Err(_) => {
-            let fallback_id = req_id + 1000;
-            let resume_req = json!({
-                "jsonrpc": "2.0",
-                "id": fallback_id,
-                "method": "session/resume",
-                "params": {
-                    "sessionId": session_id,
-                    "cwd": cwd,
-                    "mcpServers": [],
-                }
-            });
-            write_json_line(stdin, &resume_req)?;
-            let _ = read_response_for_id(reader, fallback_id)?;
-            Ok(())
-        }
-    }
-}
-
-fn spawn_acp_reader_thread(
-    state: Arc<Mutex<AdapterState>>,
-    session_id: SessionId,
-    mut reader: BufReader<std::process::ChildStdout>,
-) {
-    thread::spawn(move || {
-        let mut assistant_buf = String::new();
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) => break,
-                Ok(_) => {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-                        continue;
-                    };
-                    handle_acp_incoming_message(&state, &session_id, &msg, &mut assistant_buf);
-                }
-                Err(_) => break,
-            }
-        }
-    });
-}
-
-fn handle_acp_incoming_message(
-    state: &Arc<Mutex<AdapterState>>,
-    default_session_id: &SessionId,
-    msg: &Value,
-    assistant_buf: &mut String,
-) {
-    if let Some(method) = msg.get("method").and_then(Value::as_str) {
-        let params = msg.get("params").unwrap_or(&Value::Null);
-        let sid = params
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .map(SessionId::new)
-            .unwrap_or_else(|| default_session_id.clone());
-        match method {
-            "session/update" => {
-                if let Some(update) = params.get("update")
-                    && let Some(event) = map_session_update(&sid, update, assistant_buf)
-                    && let Ok(mut guard) = state.lock()
-                {
-                    guard.events.push(event);
-                }
-            }
-            "session/request_permission" => {
-                if let Some(rpc_id) = msg.get("id").cloned() {
-                    let request_id = rpc_id_to_string(&rpc_id);
-                    let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
-                    let tool_name = tool_call
-                        .get("title")
-                        .or_else(|| tool_call.get("name"))
-                        .or_else(|| tool_call.get("kind"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("Tool permission")
-                        .to_string();
-                    let command_or_args = format_tool_input_summary(tool_call.get("rawInput"));
-                    let summary = command_or_args.clone().unwrap_or_else(|| tool_name.clone());
-                    let options = parse_permission_options(params.get("options"));
-
-                    if let Ok(mut guard) = state.lock() {
-                        if let Some(active) = guard.sessions.get_mut(&sid) {
-                            active
-                                .pending_approvals
-                                .insert(request_id.clone(), PendingPermission { rpc_id, options });
-                        }
-                        guard
-                            .events
-                            .push(SessionEvent::ApprovalRequested(ApprovalRequest {
-                                id: request_id,
-                                session_id: sid,
-                                harness: HarnessKind::Antigravity,
-                                tool_name,
-                                summary,
-                                command_or_args,
-                            }));
-                    }
-                }
-            }
-            _ => {}
-        }
-        return;
-    }
-
-    // JSON-RPC response (e.g. completion of session/prompt).
-    if msg.get("id").is_some() {
-        let mut emitted = Vec::new();
-        if let Some(err) = msg.get("error") {
-            assistant_buf.clear();
-            let message = err
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("ACP request failed")
-                .to_string();
-            emitted.push(SessionEvent::Error {
-                session_id: Some(default_session_id.clone()),
-                harness: HarnessKind::Antigravity,
-                message: message.clone(),
-            });
-            emitted.push(SessionEvent::StatusChanged {
-                session_id: default_session_id.clone(),
-                harness: HarnessKind::Antigravity,
-                status: SessionStatus::Error { message },
-            });
-        } else if let Some(result) = msg.get("result") {
-            let stop_reason = result
-                .get("stopReason")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if stop_reason.eq_ignore_ascii_case("cancelled") {
-                assistant_buf.clear();
-                emitted.push(SessionEvent::StatusChanged {
-                    session_id: default_session_id.clone(),
-                    harness: HarnessKind::Antigravity,
-                    status: SessionStatus::Idle,
-                });
-            } else {
-                if !assistant_buf.is_empty() {
-                    emitted.push(SessionEvent::AssistantMessageCompleted {
-                        session_id: default_session_id.clone(),
-                        harness: HarnessKind::Antigravity,
-                        text: std::mem::take(assistant_buf),
-                    });
-                }
-                emitted.push(SessionEvent::StatusChanged {
-                    session_id: default_session_id.clone(),
-                    harness: HarnessKind::Antigravity,
-                    status: SessionStatus::Completed,
-                });
-            }
-        }
-
-        if !emitted.is_empty()
-            && let Ok(mut guard) = state.lock()
-        {
-            guard.events.extend(emitted);
-        }
-    }
-}
-
-fn map_session_update(
-    session_id: &SessionId,
-    update: &Value,
-    assistant_buf: &mut String,
-) -> Option<SessionEvent> {
-    let kind = update.get("sessionUpdate").and_then(Value::as_str)?;
-    match kind {
-        "agent_message_chunk" | "assistant_message_chunk" => {
-            let text = extract_content_text(update.get("content"))?;
-            if text.is_empty() {
-                return None;
-            }
-            assistant_buf.push_str(&text);
-            Some(SessionEvent::AssistantMessageDelta {
-                session_id: session_id.clone(),
-                harness: HarnessKind::Antigravity,
-                text,
-            })
-        }
-        "user_message_chunk" => {
-            let text = extract_content_text(update.get("content"))?;
-            if text.is_empty() {
-                return None;
-            }
-            Some(SessionEvent::UserMessage {
-                session_id: session_id.clone(),
-                harness: HarnessKind::Antigravity,
-                text,
-            })
-        }
-        "tool_call" => {
-            let call_id = update
-                .get("toolCallId")
-                .and_then(Value::as_str)
-                .unwrap_or("tool-call")
-                .to_string();
-            let tool_name = update
-                .get("title")
-                .or_else(|| update.get("name"))
-                .or_else(|| update.get("kind"))
-                .and_then(Value::as_str)
-                .unwrap_or("Tool")
-                .to_string();
-            let summary = format_tool_input_summary(update.get("rawInput"))
-                .unwrap_or_else(|| tool_name.clone());
-            Some(SessionEvent::ToolCallStarted {
-                session_id: session_id.clone(),
-                harness: HarnessKind::Antigravity,
-                call_id,
-                tool_name,
-                summary,
-            })
-        }
-        "tool_call_update" => {
-            let status = update
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let is_error = status == "failed" || status == "error";
-            if status != "completed" && !is_error {
-                return None;
-            }
-            let call_id = update
-                .get("toolCallId")
-                .and_then(Value::as_str)
-                .unwrap_or("tool-call")
-                .to_string();
-            let tool_name = update
-                .get("title")
-                .or_else(|| update.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("Tool")
-                .to_string();
-            let output = extract_tool_output(update);
-            Some(SessionEvent::ToolCallCompleted {
-                session_id: session_id.clone(),
-                harness: HarnessKind::Antigravity,
-                call_id,
-                tool_name,
-                output,
-                is_error,
-            })
-        }
-        _ => None,
-    }
-}
-
-fn rpc_id_to_string(id: &Value) -> String {
-    match id {
-        Value::String(s) => s.clone(),
-        Value::Number(n) => n.to_string(),
-        other => other.to_string(),
-    }
-}
-
-fn parse_permission_options(options: Option<&Value>) -> Vec<PermissionOption> {
-    let Some(arr) = options.and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    arr.iter()
-        .filter_map(|item| {
-            let option_id = item.get("optionId").and_then(Value::as_str)?.to_string();
-            let kind = item
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            Some(PermissionOption { option_id, kind })
-        })
-        .collect()
-}
-
-fn build_permission_outcome(options: &[PermissionOption], decision: &ApprovalDecision) -> Value {
-    let preferred_kinds: &[&str] = match decision {
-        ApprovalDecision::ApproveOnce => &["allow_once", "allow_always"],
-        ApprovalDecision::ApproveForSession => &["allow_always", "allow_once"],
-        ApprovalDecision::Deny { .. } => &["reject_once", "reject_always"],
-    };
-
-    for kind in preferred_kinds {
-        if let Some(opt) = options.iter().find(|o| o.kind == *kind) {
-            return json!({
-                "outcome": "selected",
-                "optionId": opt.option_id,
-            });
-        }
-    }
-
-    match decision {
-        ApprovalDecision::ApproveOnce => json!({
-            "outcome": "selected",
-            "optionId": "allow_once",
-        }),
-        ApprovalDecision::ApproveForSession => json!({
-            "outcome": "selected",
-            "optionId": "allow_always",
-        }),
-        ApprovalDecision::Deny { .. } => json!({
-            "outcome": "cancelled",
-        }),
-    }
-}
-
-fn extract_content_text(content: Option<&Value>) -> Option<String> {
-    let val = content?;
-    if let Some(s) = val.as_str() {
-        return Some(s.to_string());
-    }
-    if let Some(text) = val.get("text").and_then(Value::as_str) {
-        return Some(text.to_string());
-    }
-    if let Some(arr) = val.as_array() {
-        let mut out = String::new();
-        for item in arr {
-            if let Some(text) = item.get("text").and_then(Value::as_str) {
-                out.push_str(text);
-            } else if let Some(inner) = item
-                .get("content")
-                .and_then(|c| c.get("text"))
-                .and_then(Value::as_str)
-            {
-                out.push_str(inner);
-            }
-        }
-        if !out.is_empty() {
-            return Some(out);
-        }
-    }
-    None
-}
-
-fn format_tool_input_summary(raw_input: Option<&Value>) -> Option<String> {
-    let val = raw_input?;
-    if let Some(cmd) = val.get("command").and_then(Value::as_str) {
-        return Some(cmd.to_string());
-    }
-    if let Some(path) = val.get("path").and_then(Value::as_str) {
-        return Some(path.to_string());
-    }
-    if let Some(s) = val.as_str() {
-        return Some(s.to_string());
-    }
-    if !val.is_null() {
-        return serde_json::to_string(val).ok();
-    }
-    None
-}
-
-fn extract_tool_output(update: &Value) -> String {
-    if let Some(raw) = update.get("rawOutput") {
-        if let Some(s) = raw.as_str() {
-            return s.to_string();
-        }
-        if let Some(stdout) = raw.get("stdout").and_then(Value::as_str) {
-            return stdout.to_string();
-        }
-        if let Some(err) = raw.get("error").and_then(Value::as_str) {
-            return err.to_string();
-        }
-        if !raw.is_null()
-            && let Ok(serialized) = serde_json::to_string(raw)
-        {
-            return serialized;
-        }
-    }
-    if let Some(text) = extract_content_text(update.get("content")) {
-        return text;
-    }
-    String::new()
 }
 
 fn resolve_antigravity_binary(config: &HarnessConfig) -> Option<String> {
@@ -931,6 +237,176 @@ fn resolve_antigravity_binary(config: &HarnessConfig) -> Option<String> {
         }
         _ => None,
     }
+}
+
+fn parse_http_conversations(payload: &Value) -> Option<Vec<SessionSummary>> {
+    let items = payload
+        .as_array()
+        .or_else(|| payload.get("conversations").and_then(Value::as_array))
+        .or_else(|| payload.get("items").and_then(Value::as_array))?;
+
+    let mut sessions = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(id) = item
+            .get("conversation_id")
+            .or_else(|| item.get("conversationId"))
+            .or_else(|| item.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+
+        let parent_id = item
+            .get("parent_conversation_id")
+            .or_else(|| item.get("parentConversationId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if !parent_id.is_empty() {
+            continue;
+        }
+
+        let raw_title = item.get("title").and_then(Value::as_str).unwrap_or("");
+        let preview = item.get("preview").and_then(Value::as_str).unwrap_or("");
+        let title = select_title(raw_title, preview, id);
+
+        let cwd = item
+            .get("cwd")
+            .or_else(|| item.get("workspace"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                item.get("workspace_uris")
+                    .or_else(|| item.get("workspaceUris"))
+                    .and_then(|v| match v {
+                        Value::String(s) => extract_first_workspace_cwd(s),
+                        Value::Array(arr) => arr.iter().filter_map(Value::as_str).find_map(|uri| {
+                            let trimmed = uri.trim();
+                            if let Some(path) = trimmed.strip_prefix("file://") {
+                                let decoded = percent_decode(path);
+                                (!decoded.is_empty()).then_some(decoded)
+                            } else if trimmed.starts_with('/') {
+                                Some(trimmed.to_string())
+                            } else {
+                                None
+                            }
+                        }),
+                        _ => None,
+                    })
+            });
+
+        let status_str = item.get("status").and_then(Value::as_str).unwrap_or("");
+        let not_fully_idle = item
+            .get("not_fully_idle")
+            .or_else(|| item.get("notFullyIdle"))
+            .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n != 0)))
+            .unwrap_or(false);
+        let status = map_antigravity_status(status_str, not_fully_idle);
+
+        let updated_at_epoch_ms = item
+            .get("updated_at_epoch_ms")
+            .or_else(|| item.get("updatedAtEpochMs"))
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                item.get("last_modified_time")
+                    .or_else(|| item.get("lastModifiedTime"))
+                    .or_else(|| item.get("updatedAt"))
+                    .and_then(Value::as_str)
+                    .and_then(parse_timestamp_epoch_ms)
+            });
+
+        sessions.push(SessionSummary {
+            id: SessionId::new(id),
+            harness: HarnessKind::Antigravity,
+            title,
+            cwd,
+            status,
+            updated_at_epoch_ms,
+        });
+    }
+    Some(sessions)
+}
+
+fn parse_transcript_jsonl(session_id: &SessionId, path: &Path) -> Vec<SessionEvent> {
+    let Ok(file) = File::open(path) else {
+        return Vec::new();
+    };
+    let reader = BufReader::new(file);
+    let mut events = Vec::new();
+    for line in reader.lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let role = val
+            .get("role")
+            .or_else(|| val.get("type"))
+            .or_else(|| val.get("sender"))
+            .or_else(|| val.get("message").and_then(|m| m.get("role")))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        let text = extract_transcript_text(&val);
+        let Some(text) = text.filter(|t| !t.trim().is_empty()) else {
+            continue;
+        };
+
+        match role.as_str() {
+            "user" | "human" | "user_message" => {
+                events.push(SessionEvent::UserMessage {
+                    session_id: session_id.clone(),
+                    harness: HarnessKind::Antigravity,
+                    text,
+                });
+            }
+            "assistant" | "model" | "agent" | "assistant_message" => {
+                events.push(SessionEvent::AssistantMessageCompleted {
+                    session_id: session_id.clone(),
+                    harness: HarnessKind::Antigravity,
+                    text,
+                });
+            }
+            _ => {}
+        }
+    }
+    events
+}
+
+fn extract_transcript_text(val: &Value) -> Option<String> {
+    if let Some(text) = val.get("text").and_then(Value::as_str) {
+        return Some(text.trim().to_string());
+    }
+    if let Some(content) = val
+        .get("content")
+        .or_else(|| val.get("message").and_then(|m| m.get("content")))
+    {
+        if let Some(s) = content.as_str() {
+            return Some(s.trim().to_string());
+        }
+        if let Some(arr) = content.as_array() {
+            let parts: Vec<&str> = arr
+                .iter()
+                .filter_map(|part| {
+                    part.get("text")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .collect();
+            if !parts.is_empty() {
+                return Some(parts.join("\n"));
+            }
+        }
+    }
+    None
 }
 
 #[derive(Debug, Deserialize)]
@@ -999,11 +475,11 @@ fn query_summaries_db(db_path: &Path) -> Option<Vec<SessionSummary>> {
 fn select_title(title: &str, preview: &str, fallback_id: &str) -> String {
     let t = title.trim();
     if !t.is_empty() && t != "(untitled)" {
-        return t.to_string();
+        return compact_title(t, 80);
     }
     let p = preview.trim();
     if !p.is_empty() && p != "(untitled)" {
-        return p.to_string();
+        return compact_title(p, 80);
     }
     fallback_id.to_string()
 }
@@ -1819,5 +1295,157 @@ for line in sys.stdin:
             !still_running,
             "child ACP process {child_pid} should be reaped when adapter drops"
         );
+    }
+
+    #[test]
+    fn discovers_sessions_via_http_conversation_service_and_falls_back_gracefully() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let body = r#"{
+            "conversations": [
+                {
+                    "conversationId": "http-conv-1",
+                    "title": "Remote HTTP Session",
+                    "workspaceUris": ["file:///Users/dev/work/http-app"],
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "notFullyIdle": true,
+                    "lastModifiedTime": "2026-12-02 09:00:00+00:00"
+                },
+                {
+                    "conversationId": "http-sub-1",
+                    "title": "Subagent",
+                    "parentConversationId": "http-conv-1"
+                }
+            ]
+        }"#;
+        let body_owned = body.to_string();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok() {
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    line.clear();
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_owned}",
+                    body_owned.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let adapter = AntigravityAdapter::with_data_dir(dir.path().to_path_buf());
+        let cfg = HarnessConfig {
+            enabled: true,
+            binary_override: None,
+            endpoint_override: Some(format!("http://{addr}")),
+        };
+        let sessions = adapter.discover_sessions(&cfg).expect("http discovery");
+        server.join().expect("join server");
+
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, SessionId::new("http-conv-1"));
+        assert_eq!(sessions[0].title, "Remote HTTP Session");
+        assert_eq!(sessions[0].cwd.as_deref(), Some("/Users/dev/work/http-app"));
+        assert_eq!(sessions[0].status, SessionStatus::Running);
+
+        // Unreachable endpoint falls back gracefully to DB/CLI (empty here).
+        let closed = TcpListener::bind("127.0.0.1:0").expect("bind temp");
+        let closed_addr = closed.local_addr().expect("local addr");
+        drop(closed);
+        let fallback_cfg = HarnessConfig {
+            enabled: true,
+            binary_override: Some(
+                dir.path()
+                    .join("missing-agy")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            endpoint_override: Some(format!("http://{closed_addr}")),
+        };
+        let fallback = adapter
+            .discover_sessions(&fallback_cfg)
+            .expect("graceful fallback");
+        assert!(fallback.is_empty());
+    }
+
+    #[test]
+    fn hydrates_external_antigravity_transcript_once_from_brain_logs() {
+        use scroll_core::SessionEvent;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("conversation_summaries.db");
+        let sql = r#"
+CREATE TABLE conversation_summaries (
+    conversation_id text PRIMARY KEY,
+    title text NOT NULL DEFAULT "",
+    preview text NOT NULL DEFAULT "",
+    last_modified_time datetime NOT NULL,
+    workspace_uris text NOT NULL,
+    status text NOT NULL DEFAULT "",
+    not_fully_idle numeric NOT NULL DEFAULT false,
+    killed numeric NOT NULL DEFAULT false,
+    parent_conversation_id text NOT NULL DEFAULT ""
+);
+INSERT INTO conversation_summaries VALUES
+    ('conv-hydrated-1', 'Hydrated Session', '', '2026-12-02 08:08:35+00:00', '["file:///Users/dev/work/app"]', 'CASCADE_RUN_STATUS_IDLE', 0, 0, '');
+"#;
+        let status = Command::new("sqlite3")
+            .arg(&db_path)
+            .arg(sql)
+            .status()
+            .expect("sqlite3");
+        assert!(status.success());
+
+        let log_dir = dir
+            .path()
+            .join("brain")
+            .join("conv-hydrated-1")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&log_dir).expect("mkdir logs");
+        let transcript = [
+            r#"{"role":"user","content":"Check the build"}"#,
+            r#"{"role":"assistant","content":[{"type":"text","text":"Build is green."}]}"#,
+        ]
+        .join("\n");
+        std::fs::write(log_dir.join("transcript.jsonl"), transcript).expect("write transcript");
+
+        let adapter = AntigravityAdapter::with_data_dir(dir.path().to_path_buf());
+        let sessions = adapter
+            .discover_sessions(&HarnessConfig::default())
+            .expect("discover");
+        assert_eq!(sessions.len(), 1);
+
+        let events = adapter.poll_events();
+        assert_eq!(
+            events,
+            vec![
+                SessionEvent::UserMessage {
+                    session_id: SessionId::new("conv-hydrated-1"),
+                    harness: HarnessKind::Antigravity,
+                    text: "Check the build".into(),
+                },
+                SessionEvent::AssistantMessageCompleted {
+                    session_id: SessionId::new("conv-hydrated-1"),
+                    harness: HarnessKind::Antigravity,
+                    text: "Build is green.".into(),
+                },
+            ]
+        );
+
+        // Second discovery poll must not duplicate transcript events.
+        let _ = adapter
+            .discover_sessions(&HarnessConfig::default())
+            .expect("second discover");
+        assert!(adapter.poll_events().is_empty());
     }
 }

@@ -5,7 +5,6 @@ use scroll_core::{
     SessionId, SessionSummary,
 };
 
-use crate::detect::detect_harness;
 use crate::{HarnessError, HarnessResult};
 
 /// Unified interface implemented by each Harness adapter (Claude Code, Antigravity,
@@ -82,28 +81,6 @@ pub trait HarnessAdapter: Send + Sync {
     }
 }
 
-/// Default local binary-detection adapter for a given [`HarnessKind`].
-#[derive(Debug, Clone, Copy)]
-pub struct LocalDetectionAdapter {
-    kind: HarnessKind,
-}
-
-impl LocalDetectionAdapter {
-    pub fn new(kind: HarnessKind) -> Self {
-        Self { kind }
-    }
-}
-
-impl HarnessAdapter for LocalDetectionAdapter {
-    fn kind(&self) -> HarnessKind {
-        self.kind
-    }
-
-    fn detect(&self, config: &HarnessConfig) -> HarnessAvailability {
-        detect_harness(self.kind, config)
-    }
-}
-
 /// Registry holding the active [`HarnessAdapter`] implementation for each [`HarnessKind`].
 pub struct HarnessRegistry {
     adapters: BTreeMap<HarnessKind, Box<dyn HarnessAdapter>>,
@@ -118,11 +95,6 @@ impl HarnessRegistry {
             default_codex_adapter(),
             default_opencode_adapter(),
         ])
-    }
-
-    /// Creates a registry using local binary detection for all four supported Harnesses.
-    pub fn local_default() -> Self {
-        Self::with_default_adapters()
     }
 
     /// Creates a registry from caller-supplied adapters (e.g. fakes in tests or live adapters).

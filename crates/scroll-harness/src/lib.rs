@@ -2,6 +2,7 @@
 
 //! Harness adapters, local binary detection, and TOML configuration persistence.
 
+pub(crate) mod acp;
 mod adapter;
 pub mod antigravity;
 pub mod claude_code;
@@ -10,8 +11,9 @@ pub mod config;
 pub mod detect;
 mod error;
 pub mod opencode;
+pub(crate) mod util;
 
-pub use adapter::{HarnessAdapter, HarnessRegistry, LocalDetectionAdapter};
+pub use adapter::{HarnessAdapter, HarnessRegistry};
 pub use antigravity::AntigravityAdapter;
 pub use claude_code::ClaudeCodeAdapter;
 pub use codex::CodexAdapter;
@@ -215,19 +217,22 @@ mod tests {
                 .is_available()
         );
 
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let endpoint = format!("http://{}", listener.local_addr().expect("local addr"));
         let endpoint_cfg = HarnessConfig {
             enabled: true,
             binary_override: None,
-            endpoint_override: Some("http://127.0.0.1:4096".into()),
+            endpoint_override: Some(endpoint.clone()),
         };
         assert_eq!(
             crate::detect::detect_harness_in_paths(HarnessKind::OpenCode, &endpoint_cfg, &[]),
             HarnessAvailability::Available {
                 binary_path: String::new(),
                 version: None,
-                endpoint: Some("http://127.0.0.1:4096".into()),
+                endpoint: Some(endpoint),
             }
         );
+        drop(listener);
     }
 
     #[test]
