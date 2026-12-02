@@ -276,7 +276,7 @@ impl HarnessRegistry {
 }
 
 fn default_claude_code_adapter() -> Box<dyn HarnessAdapter> {
-    Box::new(LocalDetectionAdapter::new(HarnessKind::ClaudeCode))
+    Box::new(crate::ClaudeCodeAdapter::new())
 }
 
 fn default_antigravity_adapter() -> Box<dyn HarnessAdapter> {
