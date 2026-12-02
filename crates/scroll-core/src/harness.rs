@@ -305,6 +305,17 @@ impl SessionStatus {
             Self::WaitingForApproval | Self::WaitingForInput | Self::Error { .. }
         )
     }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Idle => "Idle",
+            Self::Running => "Running",
+            Self::WaitingForApproval => "Approval needed",
+            Self::WaitingForInput => "Input needed",
+            Self::Completed => "Completed",
+            Self::Error { .. } => "Error",
+        }
+    }
 }
 
 /// Summary metadata for a Session owned by a Harness.
@@ -316,6 +327,69 @@ pub struct SessionSummary {
     pub cwd: Option<String>,
     pub status: SessionStatus,
     pub updated_at_epoch_ms: Option<u64>,
+}
+
+/// Single structured item in a Session's transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TranscriptEntry {
+    UserMessage {
+        text: String,
+    },
+    AssistantMessage {
+        text: String,
+        streaming: bool,
+    },
+    ToolCall {
+        call_id: String,
+        tool_name: String,
+        summary: String,
+        output: Option<String>,
+        is_error: bool,
+        completed: bool,
+    },
+    Approval {
+        request: ApprovalRequest,
+        decision: Option<ApprovalDecision>,
+    },
+    Error {
+        message: String,
+    },
+}
+
+/// Live Session state tracked by Scroll and routed to a Space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    pub summary: SessionSummary,
+    pub space_id: SpaceId,
+    pub transcript: Vec<TranscriptEntry>,
+    pub pending_approvals: Vec<ApprovalRequest>,
+    pub last_error: Option<String>,
+}
+
+impl Session {
+    pub fn from_summary(summary: SessionSummary, space_id: SpaceId) -> Self {
+        let last_error = match &summary.status {
+            SessionStatus::Error { message } => Some(message.clone()),
+            _ => None,
+        };
+        Self {
+            summary,
+            space_id,
+            transcript: Vec::new(),
+            pending_approvals: Vec::new(),
+            last_error,
+        }
+    }
+}
+
+/// Aggregate status counts for Sessions belonging to a Space.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionCounts {
+    pub total: usize,
+    pub running: usize,
+    pub idle: usize,
+    pub attention: usize,
+    pub error: usize,
 }
 
 /// Pending tool permission request emitted by a Harness.

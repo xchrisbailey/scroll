@@ -143,4 +143,49 @@ impl HarnessRegistry {
         }
         result
     }
+
+    /// Discovers Sessions from every enabled Harness, converting adapter errors into
+    /// harness-level [`SessionEvent::Error`] entries so one failing adapter never blocks others.
+    pub fn discover_enabled_sessions(&self, config: &ScrollConfig) -> Vec<SessionEvent> {
+        let mut events = Vec::new();
+        for kind in HarnessKind::ALL {
+            let harness_cfg = config.harness_config(kind);
+            if !harness_cfg.enabled {
+                continue;
+            }
+            let Some(adapter) = self.adapters.get(&kind) else {
+                continue;
+            };
+            match adapter.discover_sessions(&harness_cfg) {
+                Ok(summaries) => {
+                    for summary in summaries {
+                        events.push(SessionEvent::SessionDiscovered(summary));
+                    }
+                }
+                Err(err) => {
+                    events.push(SessionEvent::Error {
+                        session_id: None,
+                        harness: kind,
+                        message: err.to_string(),
+                    });
+                }
+            }
+        }
+        events
+    }
+
+    /// Polls pending structured events from every enabled Harness.
+    pub fn poll_enabled_events(&self, config: &ScrollConfig) -> Vec<SessionEvent> {
+        let mut events = Vec::new();
+        for kind in HarnessKind::ALL {
+            let harness_cfg = config.harness_config(kind);
+            if !harness_cfg.enabled {
+                continue;
+            }
+            if let Some(adapter) = self.adapters.get(&kind) {
+                events.extend(adapter.poll_events());
+            }
+        }
+        events
+    }
 }

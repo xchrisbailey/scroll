@@ -252,4 +252,118 @@ mod tests {
         assert!(detected[&HarnessKind::ClaudeCode].is_available());
         assert!(!detected[&HarnessKind::Codex].is_available());
     }
+
+    #[test]
+    fn harness_registry_discovers_and_polls_only_enabled_harnesses() {
+        use scroll_core::{SessionEvent, SessionStatus, SessionSummary};
+        use std::sync::Mutex;
+
+        struct FakeSessionAdapter {
+            kind: HarnessKind,
+            sessions: Result<Vec<SessionSummary>, String>,
+            events: Mutex<Vec<SessionEvent>>,
+        }
+
+        impl crate::HarnessAdapter for FakeSessionAdapter {
+            fn kind(&self) -> HarnessKind {
+                self.kind
+            }
+
+            fn detect(&self, _config: &HarnessConfig) -> HarnessAvailability {
+                HarnessAvailability::Available {
+                    binary_path: format!("/fake/{}", self.kind.id()),
+                    version: Some("1.0".into()),
+                    endpoint: None,
+                }
+            }
+
+            fn discover_sessions(
+                &self,
+                _config: &HarnessConfig,
+            ) -> crate::HarnessResult<Vec<SessionSummary>> {
+                match &self.sessions {
+                    Ok(list) => Ok(list.clone()),
+                    Err(msg) => Err(crate::HarnessError::Protocol(msg.clone())),
+                }
+            }
+
+            fn poll_events(&self) -> Vec<SessionEvent> {
+                std::mem::take(&mut *self.events.lock().expect("lock"))
+            }
+        }
+
+        let enabled_summary = SessionSummary {
+            id: SessionId::new("s-claude"),
+            harness: HarnessKind::ClaudeCode,
+            title: "Active".into(),
+            cwd: Some("/Users/dev/work/app".into()),
+            status: SessionStatus::Running,
+            updated_at_epoch_ms: Some(10),
+        };
+        let disabled_summary = SessionSummary {
+            id: SessionId::new("s-codex"),
+            harness: HarnessKind::Codex,
+            title: "Disabled".into(),
+            cwd: Some("/Users/dev/work/app".into()),
+            status: SessionStatus::Idle,
+            updated_at_epoch_ms: Some(20),
+        };
+
+        let registry = crate::HarnessRegistry::from_adapters(vec![
+            Box::new(FakeSessionAdapter {
+                kind: HarnessKind::ClaudeCode,
+                sessions: Ok(vec![enabled_summary.clone()]),
+                events: Mutex::new(vec![SessionEvent::AssistantMessageDelta {
+                    session_id: SessionId::new("s-claude"),
+                    harness: HarnessKind::ClaudeCode,
+                    text: "hello".into(),
+                }]),
+            }),
+            Box::new(FakeSessionAdapter {
+                kind: HarnessKind::Codex,
+                sessions: Ok(vec![disabled_summary]),
+                events: Mutex::new(vec![SessionEvent::AssistantMessageDelta {
+                    session_id: SessionId::new("s-codex"),
+                    harness: HarnessKind::Codex,
+                    text: "should-not-poll".into(),
+                }]),
+            }),
+            Box::new(FakeSessionAdapter {
+                kind: HarnessKind::OpenCode,
+                sessions: Err("connection refused".into()),
+                events: Mutex::new(Vec::new()),
+            }),
+        ]);
+
+        let mut config = ScrollConfig::default();
+        config.set_harness_enabled(HarnessKind::ClaudeCode, true);
+        config.set_harness_enabled(HarnessKind::Codex, false);
+        config.set_harness_enabled(HarnessKind::OpenCode, true);
+
+        let discovered = registry.discover_enabled_sessions(&config);
+        assert_eq!(discovered.len(), 2);
+        assert_eq!(
+            discovered[0],
+            SessionEvent::SessionDiscovered(enabled_summary)
+        );
+        assert!(matches!(
+            &discovered[1],
+            SessionEvent::Error {
+                session_id: None,
+                harness: HarnessKind::OpenCode,
+                message,
+            } if message.contains("connection refused")
+        ));
+
+        let polled = registry.poll_enabled_events(&config);
+        assert_eq!(polled.len(), 1);
+        assert_eq!(
+            polled[0],
+            SessionEvent::AssistantMessageDelta {
+                session_id: SessionId::new("s-claude"),
+                harness: HarnessKind::ClaudeCode,
+                text: "hello".into(),
+            }
+        );
+    }
 }
