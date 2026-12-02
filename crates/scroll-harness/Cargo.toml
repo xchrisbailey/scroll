@@ -1,0 +1,17 @@
+[package]
+name = "scroll-harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+scroll-core.workspace = true
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

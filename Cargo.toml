@@ -2,10 +2,12 @@
 resolver = "3"
 members = [
     "crates/scroll-core",
+    "crates/scroll-harness",
     "crates/scroll-app",
 ]
 default-members = [
     "crates/scroll-core",
+    "crates/scroll-harness",
     "crates/scroll-app",
 ]
 
@@ -16,6 +18,7 @@ license = "MIT"
 
 [workspace.dependencies]
 scroll-core = { path = "crates/scroll-core" }
+scroll-harness = { path = "crates/scroll-harness" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "40eb4ae5b79b91c7ac30c35486849e9f1a75995a" }
 
 [patch.crates-io]
